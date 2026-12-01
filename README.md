@@ -1,20 +1,11 @@
-# NRL Parse 3.5 on eight GPUs
+# Eight-RTX NRL benchmark on blind DC10K
 
-Use this benchmark branch to compare the December 1 NRL main snapshot with three individual changes and their combination on the same blind DC10K manifest. Follow RUNBOOK.md for resource settings, run order, timing and quality metrics.
+**Start with [RUNBOOK.md](RUNBOOK.md).** It defines A (native Parse 3.5 on frozen NRL main), the three single-change experiments, B (combined Parse changes), and C (stock layout/OCR). Every full extraction gets a separate eight-GPU NRL retrieval evaluation.
 
-## Start on the eight-GPU machine
+**Status, December 1, 2026:** documentation and CPU planner audit. The existing launcher needs two stock-SDK corrections before timing A/B at 112 Ray CPU slots. C needs its own output adapter and reporting path. The runbook identifies each acceptance check. Eight-GPU PPS and quality are pending.
 
-1. Clone this branch onto local SSD. The operator supplies the DC10K PDFs, frozen inventory, judgments, offline model cache and assigned eight GPU UUIDs.
-2. Copy `cohort.jsonl.gz` and the `labels/` directory from the approved handoff into the root of this clone. If you already have the original tarball, run the following from the clone.
+- [Settings audit and model pins](SETTINGS_AUDIT.md)
+- [Stock default NRL graph, page projection and acceptance checks](DEFAULT_NRL.md)
+- [Jacob Ioffe’s eight-RTX results and their timing boundaries](PRIOR_ART.md)
 
-```bash
-tar -xzf /path/to/nrl-eight-gpu-handoff-20261201.tar.gz --strip-components=1 \
-    nrl-eight-gpu-handoff-20261201/cohort.jsonl.gz nrl-eight-gpu-handoff-20261201/labels
-sha256sum -c INPUTS.sha256
-python3 campaign.py inventory
-```
-
-3. Read RUNBOOK.md, set the allocation and environment variables, import the two candidate commits from candidate.bundle, verify SSD input hashes and run both smokes before the full campaign. The host needs an installed Parse environment and a compatible NRL retrieval environment.
-4. Run each full extraction and its eight-GPU retrieval evaluation in the documented order. Report validated populated PPS, retained failures, Recall@5, Recall@10 and nDCG@10. Keep receipts on the assigned machine. The source branch pins the benchmark and contains no eight-GPU results.
-
-The [renderer and guard audit](RUNBOOK.md#why-the-renderer-stays-stock) links the source on both frameworks and gives CPU reproduction commands. The direct-document PDFium shortcut changed decoded pixels on 3/235 sampled pages. The eight-GPU matrix therefore compares three candidates while preserving NRL's current renderer.
+The GitHub branch contains the existing benchmark code and candidate bundle. The shared NFS copy contains the documentation. The frozen input inventory and labels still come from the approved data handoff; verify them against INPUTS.sha256 in the checkout.

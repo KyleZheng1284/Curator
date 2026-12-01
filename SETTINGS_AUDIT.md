@@ -1,0 +1,36 @@
+# Eight-GPU settings audit
+
+On December 1, 2026 the upstream `refs/heads/main` SHA was `3fcf048cea1f9bd2942cc2e88570bee9ac0920d9`. This audit inspected that source and exercised its CPU resource planner with simulated capacity of 112 Ray CPUs and 8 GPUs. Device participation and throughput require measurements on the target. [Frozen NRL main](https://github.com/NVIDIA/NeMo-Retriever/tree/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9)
+
+## Two corrections before running the historical launcher
+
+1. **Resolve automatic image cropping the way the SDK does.** For this extraction-only graph, public GraphIngestor resolves `extract_images=None` to false. Passing an unresolved ExtractParams to the low-level graph builder turns crop extraction on, adding a second 72-DPI render and crop work. Before calling the builder or deriving overrides, call `resolve_effective_extract_params(params, caption_params=None, dedup_params=None, store_params=None)` from `nemo_retriever.ingestor.plans`. Assert the PDF extractor receives `extract_images=False` and `extract_page_as_image=True` for A, the single changes, B and C. This retains the page image each extractor needs. [SDK resolution](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/ingestor/plans.py#L111) · [Low-level conversion](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/operators/extract/pdf/extract.py#L58)
+2. **Let Ray resize heuristic pools.** The published handoff at `d44086e` calls `RayDataExecutor(graph, node_overrides=overrides)`. This treats the requested 128 rendering actors as fixed. Using the real planner, graph and filesystem source reservation, A then asks for at least **139 CPUs**, and C for **179 CPUs**. Both fail admission against 112. Follow the SDK and pass `auto_concurrency_nodes=default_concurrency_node_names(params, None, None, None)` from `nemo_retriever.graph.ingestor_runtime` to the constructor. The helper excludes the explicitly assigned eight Parse replicas. For explicit caller-supplied node concurrency overrides, exclude those node names too, exactly as GraphIngestor does. Repeat the planner check with actual host capacity. [GraphIngestor executor construction](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/ingestor/graph_ingestor.py#L1090) · [Admission logic](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/graph/executor.py#L333)
+
+## What the native planner admitted on CPU
+
+| Extractor | Source conversion / page split | PDF rendering pool | Inference pool | Ray GPU reservations |
+|---|---|---|---|---|
+| A, B and Parse single changes | 1 actor each | 91 actors, batches of 4 pages | 8 local Parse actors, batches of 64 pages | 1 GPU per actor, 8 total |
+| C, stock `ExtractParams()` | 1 actor each | 50 actors, batches of 4 pages | 24 page-element actors, batches of 24; 24 OCR v2 actors, batches of 32 | 0.1 GPU per actor in each pool, 4.8 total |
+
+These counts came from native admission with a filesystem read reservation of 1 CPU, all 112 slots available, and no pre-existing jobs. The comparison holds the **hardware allocation** fixed. Fractional Ray GPU resources control placement; they do not enforce a per-process VRAM limit. C uses the stock hybrid pipeline, with table content extracted by its normal path. There is no separate TableStructureActor in the default graph. Record actual per-device application PIDs, stage concurrency, utilization and peak memory. A saturation experiment that changes C's pools belongs in a separate row.
+
+## Parse configurations
+
+| Setting | A, stock Parse | B, candidate |
+|---|---|---|
+| Source SHA | `3fcf048cea1f9bd2942cc2e88570bee9ac0920d9` | `f46623b1fb0352fcd23d9a2e89379c71c8d737dd` (guard-only parent `7fe10fa6b9077abb9f3beff893a7122b170a0c30`) |
+| Model | Nemotron-3.5-Parse, `72ad4d71dd827135ee581502363e14748008900a`; draft in its `dflash2/` directory | Same snapshot and draft weights |
+| Raster and projection | 200-DPI ceiling, 1024 fit box, JPEG quality 100; ordered page text from extraction graph | Identical |
+| Generation | Native single pass, native bbox/classes/markdown/no-text-in-picture prompt, greedy temperature 0, top-k 1, penalty 1.1, cap 9,000 output tokens | Identical, plus 8–128-token patterns, 200 repeats; scored as failed when stopped |
+| Engine | TP1, BF16, actor-local async vLLM, 128 sequences, 16,384 context, 16,384 batched tokens, 24 GiB KV per engine, configured memory fraction 0.30, prefix caching off, processor cache 0, full-decode CUDA graphs | Same engine settings except draft length |
+| Draft and copy path | DFlash2 auto selects 32; decoded RGB copied once more | Draft 16; omit final array copy and retain the blank-page check |
+
+The source requests FA3. The vLLM version inspected on the earlier RTX host can fall back to FA4 or FA2 on Blackwell. Record the selected decoder backend, actual KV allocation and graph capture from each actor's startup logs. The configured memory fraction and fixed KV allocation are distinct settings. Record GPU model, total memory and peak observed usage separately. [Model pins](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/models/hf_model_registry.py#L25) · [Stock Parse engine](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/models/local/nemotron_parse35.py#L171)
+
+## Reproduction receipt for the target
+
+* Record the full imported source SHA of extraction and evaluation separately, the handoff SHA, resolved checkpoint revisions, and SHA-256 of the loaded weights (including DFlash2) or a verified content-addressed inventory. Keep equivalent files on local SSD. Freeze CUDA driver, PyTorch, vLLM, Ray and pypdfium2 versions and hardware allocation across extractions. Save model hashes and environment information once outside timing; reference that receipt by digest in each result.
+* The warm-engine clock from earlier Curator tests starts later than this graph clock. Apply the same graph-submission-to-persisted-page-readback clock to A, B and C; publish engine startup separately if instrumented. Retain errors, truncations, repetitions, blanks and physical-page identity. Use the identical blind manifest, no resume, and no preceding phase holding GPU memory.
+* After each full extraction, run the same page-text retrieval scorer with 8 one-GPU actors. Its historical source snapshot is `6f68bc09739cd8430ca395676f5d6080b4d11bc6`; verify which source the evaluator environment actually imports. The ranker uses Nemotron-3.5-Embed-1B-BF16 revision `31c680be8801b56d4376550c678301bbb2d18f31`, batch 64, normalized 2,048-dimensional vectors, max document/query lengths 8,192/128, vLLM fraction 0.45, 6 GiB Ray object store, and all 1,347 judgments. With 112 slots the scorer requests 13 CPUs per actor. Capture actor UUID/vector counts and preserve per-query rankings, including misses when an extraction failed. A/B isolates Parse changes; C compares extraction recipes under a shared budget and scoring contract.

@@ -1,81 +1,49 @@
-# Eight-GPU NRL Parse 3.5 qualification on blind DC10K
+# Eight-RTX DC10K comparison
 
-Measure stock NRL main at the frozen revision and the measured candidate on the same eight GPUs. Run single-factor arms to explain the difference. Every full extraction gets its own full NRL Graph retrieval evaluation. All rates below are historical until the eight-GPU receipts exist.
+**Question for the team:** how much does the combined Parse change improve native NRL Parse 3.5 on the same machine, and how do those two Parse pipelines compare with native layout/OCR on the same corpus?
 
-## What we can already reuse
+**Status on December 1, 2026:** the pinned main revision was verified against upstream. Three reviewers checked the native API, placement and historical PRs. A CPU admission test exposed a blocker in the existing low-level launcher. The corrections below are documented work for the next implementation pass. A, B and C have no eight-GPU results from this campaign yet.
 
+## Run order on the assigned host
 
-Current main already uses one model per Parse actor, concurrent actor calls, a local asynchronous vLLM engine, and in-process PDFium. The Curator measurement of 16 helper starts for 3,949 ranges belonged to its old subprocess launch boundary. The CPU parity test below explains why every timed arm keeps the native renderer. Likewise Curator HTTP frontend counts, its verified PNG cache and its overlapping Ray stages do not translate one-for-one into NRL nodes. Keep native resolution, aspect ratio, blank handling, prompt, sampling, output cap and table format fixed.
+Score every full extraction before moving to the next row, including single changes and the control repeat. Each uses the same 10,000 PDFs, 213,538 physical pages and 1,347 retrieval judgments. Use the same ordered input list without prioritizing expensive documents.
 
-## Factors to measure
+| Order | Extraction | Only change relative to A | What the result establishes |
+|---:|---|---|---|
+| 1 | **A · stock NRL Parse 3.5** | NRL main at `3fcf048cea1f9bd2942cc2e88570bee9ac0920d9`. Local single-pass Parse on eight TP1 actors. Guard off, stock RGB handling, native DFlash2 auto (32). | Baseline PPS, coverage and retrieval |
+| 2 | Guard only | `7fe10fa6b9077abb9f3beff893a7122b170a0c30`. Stop after 200 repeats of an 8–128-token pattern. Keep the raw stopped response and mark the page failed. | Decode work saved and pages affected |
+| 3 | RGB copy only | `f46623b1fb0352fcd23d9a2e89379c71c8d737dd`, guard disabled. Eliminate one decoded-array copy. | CPU-side saving with the existing blank check |
+| 4 | Draft 16 only | Main SHA, set the stock DFlash2 draft-length parameter to 16. | Engine tuning effect |
+| 5 | **B · combined Parse** | Candidate `f46623b1fb0352fcd23d9a2e89379c71c8d737dd`, guard on, RGB copy removed, draft 16. | Measured combined effect, including interactions |
+| 6 | A repeat | Restore exact A. Score it again. | Run-to-run variation and drift |
+| 7 | **C · stock default NRL** | Same main SHA as A, public SDK `ExtractParams()` on PDFs. Native PDF text, Page Elements v3 and OCR v2; table/chart extraction enabled, dedicated table-structure model and infographics off. | Separate extraction-system comparison under the same hardware and retrieval budget |
 
-| Arm | Source | Difference from stock control |
-|---|---|---|
-| main | 3fcf048 | Native local, single-pass Parse 3.5, auto DFlash2 (32 on vLLM) |
-| guard | 7fe10fa | Guard only. A pattern of 8–128 tokens repeated 200 times stops generation. Preserve raw output and failed page identity; exclude failed text from retrieval. |
-| rgb | f46623b | Guard off. Remove the extra NumPy RGB copy after image decode. Preserve the ndarray blank-page check. |
-| draft16 | 3fcf048 | Native public DFlash parameter set to 16. This is configuration tuning. |
-| stack | f46623b | All three together. Report interaction from the measured stack. If a factor hurts, freeze and measure a reduced stack separately. |
+Keep A first among full jobs. Before each new graph, use a small untimed qualification on the assigned host. Run the candidate finish-reason witness separately from the blind cohort. Report B even when a single factor hurts; any later reduced stack is another named experiment. Preserve the stock PDFium path in every timed arm. A CPU test of direct rendering from an open document changed RGB pixels on 3 of 235 sampled pages. [Audit from the earlier handoff](https://github.com/KyleZheng1284/Curator/blob/d44086e19c5c5e5ebae9f0a2a1acffff185c4df0/RUNBOOK.md#why-the-renderer-stays-stock)
 
-The RGB arm includes the disabled guard code. Verify guard-off sampling matches stock in the smoke. The candidate branch contains only NRL changes. The manifest, judgments, evidence and controller stay outside the public PR.
+## Before authorizing a timed run
 
-## Prepare the assigned host
+1. **Fix and qualify A's baseline first.** The current lower-level graph builder enables image crop extraction when passed the unresolved SDK auto value. Stock extraction-only GraphIngestor turns it off. Also pass stock automatic-pool metadata to the Ray executor. Without it the launcher asks for 139 CPUs for Parse at a 112-slot allocation; the analogous stock C graph asks for 179. The exact constructor and CPU preflight are in [DEFAULT_NRL.md](DEFAULT_NRL.md). Apply identical SDK resolution to all arms, retain the actual admitted settings and compare the planned graph with the stock SDK graph.
+2. **Implement C on native output.** The bundled matrix/launcher currently supports Parse. C needs its stock row-to-passage projection, page/stage failure accounting, and the same independent output readback as A/B. The report currently requires every run's stage overrides to match A; preserve that check for the Parse runs and compare C on the common allocation and scoring contract while reporting its native stage layout. Qualify with digital text, a scanned page, tables, an empty page and a stage failure. [C page contract](DEFAULT_NRL.md)
+3. **Freeze the allocation and inputs.** Use an exclusive eight-RTX allocation on local SSD. Record GPU model, total memory and eight UUIDs, CPU affinity and Ray slots, host RAM budget, object-store bytes, filesystem/cache policy, and run order. Verify the manifest and labels using the repository's INPUTS.sha256, then verify PDF contents using `python3 campaign.py verify-ssd`. Record the full NRL, candidate, handoff and evaluator commits and resolved model/draft hashes. If main advances, freeze a new common base and requalify the candidate before claiming a current-main comparison.
+4. **Collect actual runtime evidence.** The SDK requests eight one-GPU Parse replicas. Verify eight distinct worker-to-GPU mappings, engine startup, DFlash configuration, selected attention backend, actual memory use and active time. Stock C can pack fractional actors on fewer devices; record that count and observed peak VRAM. Eight GPUs remain reserved to both systems. A forced spread of C would be a fourth, tuned configuration.
+5. **Qualify the scorer and the resource handoff.** Release extraction actors before scoring. Use the identical pinned NRL retrieval graph and verified labels for every full output. Check all eight embedding UUIDs produced vectors, score all 1,347 queries, and save per-query rankings and per-stage times.
 
-1. Obtain an exclusive eight-GPU allocation. Record host, GPU names, memory and UUIDs, CPU affinity, local SSD capacity, driver, Ray/vLLM/PDFium versions, and resolved model and draft revisions. Stage PDFs on local SSD. Check free space after the smoke and estimate projected disk use before continuing. Retain page outcomes, raw repetition responses, timing and scores. Do not use the RTX host's device IDs or kill existing workers.
-2. Use the host's NRL Parse environment and a separate environment matching the historical NRL evaluator API. Set HF_HUB_CACHE to a cache containing the pinned Parse snapshot, its dflash2 subfolder and Embed 1B BF16 at 31c680be8801b56d4376550c678301bbb2d18f31. The runner uses offline model loading. Confirm both environments and workers resolve those snapshots. Check that the parse environment's vLLM implements RepetitionDetectionParams and returns finish_reason=repetition on an actual stopped generation.
-3. Use eight TP1 actors, one per GPU. Main specifies 128 sequences, 16,384 context, 16,384 batched tokens, 24 GiB KV per replica, memory utilization 0.30, BF16, FA3, no prefix or processor cache, full-decode graphs. Scale replica count, not per-device memory or batch budget. Confirm FA3 support on the target GPU and actual engine startup logs. For a proportional resource comparison to the historical 96 logical CPUs / 56 Ray slots, request 192 logical CPUs / 112 Ray slots when available. Record the allocation actually granted. Set object-store size from granted host RAM and /dev/shm; keep it fixed. Record all eight actors and GPU use from the allocator or a 1-second sample from nvidia-smi across each extraction before claiming eight-device performance.
-4. The supplied base is the December 1 snapshot. Compare its full SHA with upstream main before launch. If main advanced, review the diff, rebase, repeat the CPU qualification, update the matrix SHAs and identify the new base in the report. Alternatively run the frozen comparison and name the revision explicitly.
+## Settings and reporting
 
-Set these environment variables to actual absolute paths before running. NRL_REPO is a full NeMo-Retriever clone on SSD; PARSE_PYTHON and EVAL_PYTHON are the respective environment executables. OUTPUT_ROOT is a fresh SSD directory. DC10K_PDFS is the root containing the source files. CUDA_VISIBLE_DEVICES must contain the eight assigned full UUIDs. RAY_CPU_SLOTS and OBJECT_STORE_GIB must match the allocation. The eval graph uses eight embedding actors and an independent 6 GiB Ray object store. Use Python 3.11+ for the manifest hash check.
+At 112 available Ray CPUs and eight GPUs, the corrected CPU planner admitted 91 PDF rendering actors for Parse, eight local Parse replicas and 64 pages per Ray Parse batch. Each BF16 Parse engine has TP1, 128 sequences, 16,384 context, 16,384 batched tokens, 24 GiB KV and configured GPU utilization 0.30. Parse, draft, raster, prompt and generation details and exact pins are in [SETTINGS_AUDIT.md](SETTINGS_AUDIT.md).
 
-```bash
-cd /path/to/benchmark-clone
-sha256sum -c INPUTS.sha256
-git -C "$NRL_REPO" fetch origin main
-git -C "$NRL_REPO" fetch "$PWD/candidate.bundle" refs/heads/codex/parse35-dc10k-ablation:refs/heads/codex/parse35-dc10k-ablation
-python3 campaign.py verify-ssd
-./run-arm.sh main smoke-main --smoke
-./run-arm.sh stack smoke-stack --smoke
-```
+At the same allocation, stock C admitted 50 PDF rendering actors, 24 Page Elements actors at 0.1 GPU and 24 OCR actors at 0.1 GPU. The two inference pools total 4.8 logical GPU reservations. They use detector/OCR models and have no Parse KV cache. Recompute both plans if the target CPU allocation differs; record realized placements and GPU memory separately.
 
-Check the two smoke inventories and inspected output examples (ordinary page, table, blank, failure). Confirm parsed ordered text is the retrieval passage, every stopped page is excluded, no duplicate identity or silent fallback occurred, and the memory budget fits. A 32-PDF smoke is too small to establish throughput or guarantee observing a repetition. Use a known stopped page separately for the contract check; keep the blind manifest unchanged.
+For each full run, reopen the written output and reconcile every physical page. Report **populated PPS = independently verified populated pages / wall seconds from lazy graph submission through persisted page readback**. Include model startup, reading, rasterization and publication on this clock. Give retrieval its own elapsed time. Report populated, empty, failed and partial outcomes with reasons, Recall@5, Recall@10 and nDCG@10. Use the same eight-GPU Embed 1B BF16 revision and page-level ranking procedure. Keep failed pages in the inventory and their judgments in the denominator. Count each page once.
 
-```bash
-set -e
-./run-arm.sh main main-a
-./run-arm.sh guard guard-a
-./run-arm.sh rgb rgb-a
-./run-arm.sh draft16 draft-a
-./run-arm.sh stack stack-a
-./run-arm.sh main main-b
-```
+For the stand-up table use one row per run: revision, actual GPUs used, elapsed extraction seconds, populated PPS, percent versus A, failures, empties, Recall@5, Recall@10, nDCG@10 and scoring time. Percentage gain is 100 × (run PPS / A PPS − 1). Use **B versus A** for the engineering claim. Show the A repeat beside it. Treat C as the default product comparison and explain its different output and failure semantics. Compare close results against repeat variation before ranking them.
 
-Each full command streams NRL graph output to local disk, independently reopens the persisted page records, checks all physical IDs, releases Ray, then runs the pinned NRL Graph embedder on the same eight UUIDs and scores all 1,347 judgments. The page projection retains text and completion metadata. It does not preserve the entire native NRL result. On evaluator failure, preserve extraction.json and pages.jsonl, inspect the error, move any incomplete evaluation directory to an attempt-specific name and run only `"$EVAL_PYTHON" campaign.py score --output "$OUTPUT_ROOT/<attempt>"`. Allocation conflicts require waiting for the assigned GPUs to clear.
+## Historical references
 
-## Report to the team
+Jacob's eight-RTX PR reports 303 ingest pages/s for a main layout run with infographics enabled, and 186–205 for tuned Parse with embedding colocated during ingestion. Those settings and clocks differ from this extraction-plus-separate-scoring protocol. The exact commits, models, replica fractions and retrieval scores are in [PRIOR_ART.md](PRIOR_ART.md). [Upstream PR #2862](https://github.com/NVIDIA/NeMo-Retriever/pull/2862)
 
-Use populated pages divided by wall time from lazy graph submission through page-file readback. This includes engine startup, input loading, preprocessing, inference, output writing and readback. Retrieval has a separate clock. Direct comparisons require the identical output projection and clock. Leave warm PPS unreported unless actual eight-engine readiness and the population at that instant were recorded. Fail incomplete inventories; list repeated, truncated, other failures and valid empties separately. For each completed arm report seconds, validated PPS, populated/failure counts, Recall@5, Recall@10, nDCG@10 and changes against main. Use 100 × (arm PPS / main PPS − 1); report recall changes in percentage points. Show both controls and repeat close or surprising results in reverse order. Inspect gained/lost judged pages and representative source PDFs before recommending a default. Preserve changed text and raw stops for review. A single main versus stack comparison cannot isolate an individual factor.
+## Files for the target agent
 
-The launcher records one-second device samples adjacent to each extraction directory. Check that all eight devices did work, verify eight engine startups and inspect any foreign processes. The scoring receipt independently requires eight distinct embedding actors and UUIDs. Generate the completed comparison table with `python3 report.py "$OUTPUT_ROOT"`.
-
-## Why the renderer stays stock
-
-Curator keeps one child process per render worker and resets its PDFium state between ranges. Its measured saving came from avoiding repeated child startup and letting completed ranges proceed to inference. NRL already renders inside its workers. Its splitter opens the original PDF once, imports each page into a new single-page PDF and serializes it. The downstream extractor opens that single-page payload, renders page zero and closes the page and document. These are different reuse opportunities. [Curator persistent renderer](https://github.com/KyleZheng1284/Curator/blob/1630f81a544891fa80add293e286ccd99e5566e6/nemo_curator/stages/interleaved/pdf/nemotron_parse/_pdf_renderer.py#L265) · [NRL splitter](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/operators/extract/pdf/split.py#L55) · [NRL renderer](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/operators/extract/pdf/extract.py#L329)
-
-We tested the proposed shortcut on CPU. For the first 96 frozen documents, render the first, middle and last distinct physical pages through both routes using the same NRL render function. Rendering directly from the open original changed the decoded RGB pixels on **3 of 235 pages**. Keep the native split path in every timed arm. A future renderer candidate must preserve model inputs or be reported as a separate quality-changing recipe.
-
-To reproduce on an SSD with a flat PDF directory, point PYTHONPATH at the frozen NRL source and run:
-
-```bash
-CUDA_VISIBLE_DEVICES='' PYTHONPATH="$NRL_REPO/nemo_retriever/src" "$PARSE_PYTHON" \
-    check_pdfium.py "$DC10K_PDFS" cohort.jsonl.gz --docs 96 --receipt pdfium-check.json
-```
-
-The candidate's exact deltas are readable in [the guard patch](patches/guard.patch) and [the RGB patch](patches/rgb.patch). DFlash length uses upstream's existing option. The guard's CPU contract check injects one repetition finish and one regular completion through the real page-routing code. It also verifies the graph forwards the opt-in and requests eight TP1 actors. Run it from the candidate worktree with the cached model assets before GPU admission:
-
-```bash
-mkdir -p "$OUTPUT_ROOT"
-git -C "$NRL_REPO" worktree add --detach "$OUTPUT_ROOT/contract-source" f46623b
-CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 PYTHONPATH="$OUTPUT_ROOT/contract-source/nemo_retriever/src" \
-    "$PARSE_PYTHON" check_candidate.py
-```
+- GitHub benchmark checkout: [codex/nrl-eight-gpu-handoff](https://github.com/KyleZheng1284/Curator/tree/codex/nrl-eight-gpu-handoff). The existing candidate commits travel in `candidate.bundle`. Follow the settings and C qualifications above before executing any existing launcher commands.
+- Shared handoff: the NFS documentation mirror contains these five Markdown files, starting with RUNBOOK.md. The GitHub branch is the fallback on hosts without that mount.
+- Frozen data handoff: use the approved DC10K PDFs, `cohort.jsonl.gz` and `labels/` from the benchmark data archive. Verify against INPUTS.sha256. Access to the source corpus, judgments, pretrained weights and GPU allocation is separate from access to the documentation.
