@@ -5,9 +5,9 @@ Measure stock NRL main at the frozen revision and the measured candidate on the 
 ## What we can already reuse
 
 
-Current main already uses one model per Parse actor, concurrent actor calls, a local asynchronous vLLM engine, and in-process PDFium. The Curator measurement of 16 helper starts for 3,949 ranges belonged to its old subprocess launch boundary. First count PDF opens, render calls and worker PIDs in NRL on a short profile. Consider document-handle reuse only if repeated opens of the same source dominate a measured interval. Qualify handle ownership, page pixels, resets, crash isolation, timeouts and RSS before a full arm. Keep the renderer unchanged in this campaign. Likewise Curator HTTP frontend counts, its verified PNG cache and its overlapping Ray stages do not translate one-for-one into NRL nodes. Keep native resolution, aspect ratio, blank handling, prompt, sampling, output cap and table format fixed.
+Current main already uses one model per Parse actor, concurrent actor calls, a local asynchronous vLLM engine, and in-process PDFium. The Curator measurement of 16 helper starts for 3,949 ranges belonged to its old subprocess launch boundary. The CPU parity test below explains why every timed arm keeps the native renderer. Likewise Curator HTTP frontend counts, its verified PNG cache and its overlapping Ray stages do not translate one-for-one into NRL nodes. Keep native resolution, aspect ratio, blank handling, prompt, sampling, output cap and table format fixed.
 
-## Measured factors
+## Factors to measure
 
 | Arm | Source | Difference from stock control |
 |---|---|---|
@@ -57,3 +57,25 @@ Each full command streams NRL graph output to local disk, independently reopens 
 Use populated pages divided by wall time from lazy graph submission through page-file readback. This includes engine startup, input loading, preprocessing, inference, output writing and readback. Retrieval has a separate clock. Direct comparisons require the identical output projection and clock. Leave warm PPS unreported unless actual eight-engine readiness and the population at that instant were recorded. Fail incomplete inventories; list repeated, truncated, other failures and valid empties separately. For each completed arm report seconds, validated PPS, populated/failure counts, Recall@5, Recall@10, nDCG@10 and changes against main. Use 100 × (arm PPS / main PPS − 1); report recall changes in percentage points. Show both controls and repeat close or surprising results in reverse order. Inspect gained/lost judged pages and representative source PDFs before recommending a default. Preserve changed text and raw stops for review. A single main versus stack comparison cannot isolate an individual factor.
 
 The launcher records one-second device samples adjacent to each extraction directory. Check that all eight devices did work, verify eight engine startups and inspect any foreign processes. The scoring receipt independently requires eight distinct embedding actors and UUIDs. Generate the completed comparison table with `python3 report.py "$OUTPUT_ROOT"`.
+
+## Why the renderer stays stock
+
+Curator keeps one child process per render worker and resets its PDFium state between ranges. Its measured saving came from avoiding repeated child startup and letting completed ranges proceed to inference. NRL already renders inside its workers. Its splitter opens the original PDF once, imports each page into a new single-page PDF and serializes it. The downstream extractor opens that single-page payload, renders page zero and closes the page and document. These are different reuse opportunities. [Curator persistent renderer](https://github.com/KyleZheng1284/Curator/blob/1630f81a544891fa80add293e286ccd99e5566e6/nemo_curator/stages/interleaved/pdf/nemotron_parse/_pdf_renderer.py#L265) · [NRL splitter](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/operators/extract/pdf/split.py#L55) · [NRL renderer](https://github.com/NVIDIA/NeMo-Retriever/blob/3fcf048cea1f9bd2942cc2e88570bee9ac0920d9/nemo_retriever/src/nemo_retriever/operators/extract/pdf/extract.py#L329)
+
+We tested the proposed shortcut on CPU. For the first 96 frozen documents, render the first, middle and last distinct physical pages through both routes using the same NRL render function. Rendering directly from the open original changed the decoded RGB pixels on **3 of 235 pages**. Keep the native split path in every timed arm. A future renderer candidate must preserve model inputs or be reported as a separate quality-changing recipe.
+
+To reproduce on an SSD with a flat PDF directory, point PYTHONPATH at the frozen NRL source and run:
+
+```bash
+CUDA_VISIBLE_DEVICES='' PYTHONPATH="$NRL_REPO/nemo_retriever/src" "$PARSE_PYTHON" \
+    check_pdfium.py "$DC10K_PDFS" cohort.jsonl.gz --docs 96 --receipt pdfium-check.json
+```
+
+The candidate's exact deltas are readable in [the guard patch](patches/guard.patch) and [the RGB patch](patches/rgb.patch). DFlash length uses upstream's existing option. The guard's CPU contract check injects one repetition finish and one regular completion through the real page-routing code. It also verifies the graph forwards the opt-in and requests eight TP1 actors. Run it from the candidate worktree with the cached model assets before GPU admission:
+
+```bash
+mkdir -p "$OUTPUT_ROOT"
+git -C "$NRL_REPO" worktree add --detach "$OUTPUT_ROOT/contract-source" f46623b
+CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 PYTHONPATH="$OUTPUT_ROOT/contract-source/nemo_retriever/src" \
+    "$PARSE_PYTHON" check_candidate.py
+```

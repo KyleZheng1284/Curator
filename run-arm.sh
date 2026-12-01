@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 kit=$(cd "$(dirname "$0")" && pwd)
+(cd "$kit" && sha256sum --quiet -c INPUTS.sha256)
 arm=${1:?main|guard|rgb|draft16|stack}
 attempt=${2:?unique attempt name}
 : "${NRL_REPO:?}" "${PARSE_PYTHON:?}" "${EVAL_PYTHON:?}" "${OUTPUT_ROOT:?}" "${CUDA_VISIBLE_DEVICES:?}"

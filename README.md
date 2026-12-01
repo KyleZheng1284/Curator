@@ -16,3 +16,5 @@ python3 campaign.py inventory
 
 3. Read RUNBOOK.md, set the allocation and environment variables, import the two candidate commits from candidate.bundle, verify SSD input hashes and run both smokes before the full campaign. The host needs an installed Parse environment and a compatible NRL retrieval environment.
 4. Run each full extraction and its eight-GPU retrieval evaluation in the documented order. Report validated populated PPS, retained failures, Recall@5, Recall@10 and nDCG@10. Keep receipts on the assigned machine. The source branch pins the benchmark and contains no eight-GPU results.
+
+The [renderer and guard audit](RUNBOOK.md#why-the-renderer-stays-stock) links the source on both frameworks and gives CPU reproduction commands. The direct-document PDFium shortcut changed decoded pixels on 3/235 sampled pages. The eight-GPU matrix therefore compares three candidates while preserving NRL's current renderer.

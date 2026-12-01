@@ -1,6 +1,5 @@
 """Run the NRL native embedding graph and rank the same DC10K pages per arm."""
 
-import argparse
 from collections import Counter
 import json
 import os
@@ -13,14 +12,11 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-PRIOR = HERE
-sys.path.insert(0, str(PRIOR))
 
 from evaluate import (  # noqa: E402
     BATCH as PRIOR_BATCH,
     Bridge,
     DIMENSIONS,
-    EVALUATOR,
     MODEL,
     MODEL_CACHE,
     METRICS,
@@ -28,52 +24,16 @@ from evaluate import (  # noqa: E402
     REVISION,
     SmokeEmbedding,
     beir,
-    binding_paths,
-    digest,
     metrics,
-    model_snapshot,
-    read_json,
-    read_rows,
     save,
 )
 from nemo_retriever.graph.executor import RayDataExecutor  # noqa: E402
 from nemo_retriever.graph.pipeline_graph import Graph, Node  # noqa: E402
 
 
-ARMS = ('control', 'curator150', 'native150')
-FROZEN = HERE / 'frozen'
 BATCH = PRIOR_BATCH * 4
 DEVICES = 8
 CPU_COUNT = int(os.environ['RAY_CPU_SLOTS'])
-
-
-def inputs():
-    file_names = ['queries.jsonl', 'qrels.json', 'query-audit.jsonl',
-                  *(f'{arm}-pages.jsonl' for arm in ARMS)]
-    input_hashes = {}
-    for name in file_names:
-        source = FROZEN / ('native-receipt.json' if name == 'native150-pages.jsonl'
-                           else 'curator-receipt.json')
-        input_hashes[name] = digest(FROZEN / name)
-        if read_json(source)['files'][name] != input_hashes[name]:
-            raise ValueError(f'Sealed input changed: {name}')
-    queries = {str(row['query_id']): row['query'] for row in read_rows(FROZEN / 'queries.jsonl')}
-    qrels = read_json(FROZEN / 'qrels.json')
-    audit = {str(row['query_id']): row for row in read_rows(FROZEN / 'query-audit.jsonl')
-             if str(row['query_id']) in queries}
-    pages = {arm: read_rows(FROZEN / f'{arm}-pages.jsonl') for arm in ARMS}
-    ids = {row['page_id'] for row in pages['control']}
-    targets = {p for labels in qrels.values() for p in labels}
-    if (len(queries) != 414 or set(queries) != set(qrels) or set(queries) != set(audit)
-            or len(ids) != 63759 or not targets <= ids or len(targets) != 323
-            or any(len(gold) != 1 or set(gold.values()) != {1} for gold in qrels.values())):
-        raise ValueError('Full 3k cohort or its official judgments differ from the frozen contract')
-    for arm, records in pages.items():
-        if (len(records) != len(ids) or {r['page_id'] for r in records} != ids
-                or any(r['status'] not in ('valid_populated', 'valid_empty', 'failed')
-                       or (r['status'] != 'valid_populated' and r['text'].strip()) for r in records)):
-            raise ValueError(f'Page identity or extraction status mismatch in {arm}')
-    return queries, qrels, audit, pages, input_hashes
 
 
 def graph_inputs(queries, pages):
@@ -126,7 +86,7 @@ def embed(rows, gpu_uuids, output, *, smoke=False):
                      num_gpus=0 if smoke else DEVICES, include_dashboard=False, log_to_driver=False,
                      _temp_dir=temp, object_store_memory=(256 if smoke else 6144) * 1024**2,
                      runtime_env={'py_executable': sys.executable, 'env_vars': {
-                         'PYTHONPATH': os.pathsep.join((str(HERE), str(PRIOR))),
+                         'PYTHONPATH': str(HERE),
                          'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
                          'HF_HUB_CACHE': str(MODEL_CACHE), 'HUGGINGFACE_HUB_CACHE': str(MODEL_CACHE),
                          'PYTHONDONTWRITEBYTECODE': '1', 'TOKENIZERS_PARALLELISM': 'false',
@@ -226,56 +186,3 @@ def smoke(output):
             or any(result['candidate']['metrics'][m] != .5 for m in METRICS)):
         raise ValueError('Graph/scorer fixture dropped a failed extraction from the denominator')
     save(output / 'smoke.json', {'passed': True})
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('smoke', 'native'))
-    parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--guard-admission', type=Path)
-    args = parser.parse_args()
-    output = args.output.resolve()
-    if Path(sys.prefix) != EVALUATOR or not output.is_relative_to(HERE) or not output.is_dir():
-        parser.error('Use the pinned Python and an existing study output directory')
-    if args.mode == 'smoke':
-        if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
-            parser.error('A CPU smoke requires empty CUDA visibility')
-        smoke(output)
-        return
-    if args.guard_admission is None:
-        parser.error('Native evaluation requires a fresh resource guard')
-    admission = read_json(args.guard_admission)
-    visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',')
-    if (len(visible) != DEVICES or admission['availability']['gpu_uuids'] != visible
-            or not read_json(HERE / 'cpu-smoke/smoke.json')['passed']):
-        raise ValueError('Missing GPU admission or CPU scorer validation')
-    snapshot = model_snapshot()
-    queries, qrels, audit, pages, hashes = inputs()
-    rows, indexes = graph_inputs(queries, pages)
-    source_pins = {**binding_paths(), str(Path(__file__).resolve()): digest(Path(__file__))}
-    save(output / 'embedding-plan.json', {
-        'inputs': hashes, 'source_pins': source_pins, 'unique_inputs': len(rows),
-        'per_arm_passages': {arm: len(values) for arm, values in indexes.items()},
-        'queries': len(queries), 'model': MODEL, 'model_revision': REVISION,
-        'model_snapshot': str(snapshot), 'model_config_sha256': digest(snapshot / 'config.json'),
-        'batch': BATCH, 'dimensions': DIMENSIONS, 'query_tokens': 128, 'passage_tokens': 8192,
-    })
-    print(f'Starting NRL Graph for {len(rows):,} unique inputs on {DEVICES} GPUs', flush=True)
-    start = time.monotonic()
-    vectors, actors = embed(rows, visible, output)
-    graph_time = time.monotonic() - start
-    scores = score(vectors, queries, qrels, audit, pages, indexes)
-    save(output / 'results.json', {
-        'kind': 'dc10k_3k_paired_dense_extracted_page_text', 'model': MODEL,
-        'revision': REVISION, 'physical_pages_per_arm': 63759, 'eligible_queries': len(queries),
-        'unique_embedding_inputs': len(rows), 'embedding_actors': actors,
-        'graph_seconds_including_startup_and_shutdown': graph_time,
-        'scoring_seconds': time.monotonic() - start - graph_time,
-        'arms': scores, 'delta_vs_control': {arm: {
-            key: scores[arm]['metrics'][key] - scores['control']['metrics'][key] for key in METRICS}
-            for arm in ARMS if arm != 'control'},
-    })
-
-
-if __name__ == '__main__':
-    main()

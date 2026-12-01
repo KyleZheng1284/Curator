@@ -103,6 +103,7 @@ def extract(args, rows):
                     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         check(not expected, "Missing pages")
         counts = Counter()
+        failure_reasons = Counter()
         seen = set()
         with (dest / "pages.jsonl").open() as stream:
             for line in stream:
@@ -110,9 +111,12 @@ def extract(args, rows):
                 check(row["page_id"] not in seen, "Duplicate persisted page")
                 seen.add(row["page_id"])
                 counts[row["status"]] += 1
+                if row["status"] == "failed":
+                    failure_reasons[row["completion"].get("finish_reason") or "other"] += 1
         check(seen == ids(rows), "Readback differs from manifest")
         elapsed = time.monotonic() - start
         result = dict(commit=sha, arm=args.arm, gpu_uuids=pool, cpu_slots=cpu, counts=counts,
+                      failure_reasons=failure_reasons, object_store_gib=int(os.environ["OBJECT_STORE_GIB"]),
                       config=params.model_dump(mode="json"), overrides=overrides, seconds=elapsed,
                       populated_pps=counts["valid_populated"]/elapsed, clock="graph submission through file readback")
         (dest / "extraction.json").write_text(json.dumps(result, indent=2, default=str))

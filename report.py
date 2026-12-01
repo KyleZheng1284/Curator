@@ -11,7 +11,7 @@ print('|---|---:|---:|---:|---:|---:|---:|---:|')
 for path in sorted(root.glob('*/evaluation/scores.json')):
     arm = path.parents[1]
     run = load(arm / 'extraction.json')
-    if run['gpu_uuids'] != baseline['gpu_uuids'] or run['cpu_slots'] != baseline['cpu_slots']:
+    if any(run[key] != baseline[key] for key in ('gpu_uuids', 'cpu_slots', 'object_store_gib', 'overrides')):
         raise ValueError(f'{arm}: allocation changed')
     metrics = load(path)['arms'][run['arm']]['metrics']
     rate = run['populated_pps']
