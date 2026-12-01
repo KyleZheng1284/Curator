@@ -28,6 +28,19 @@ Keep A first among full jobs. Before each new graph, use a small untimed qualifi
 4. **Collect actual runtime evidence.** The SDK requests eight one-GPU Parse replicas. Verify eight distinct worker-to-GPU mappings, engine startup, DFlash configuration, selected attention backend, actual memory use and active time. Stock C can pack fractional actors on fewer devices; record that count and observed peak VRAM. Eight GPUs remain reserved to both systems. A forced spread of C would be a fourth, tuned configuration.
 5. **Qualify the scorer and the resource handoff.** Release extraction actors before scoring. Use the identical pinned NRL retrieval graph and verified labels for every full output. Check all eight embedding UUIDs produced vectors, score all 1,347 queries, and save per-query rankings and per-stage times.
 
+## Eight-device sign-off
+
+A fresh CPU replay against the published launcher reproduced the 139-CPU Parse request. A prospective default graph constructed the same way requested 179 CPUs. The SDK-equivalent plans below both admitted at 112 slots. On the preparation host the candidate Git bundle, frozen manifest and judgment hashes verified. The target still needs its own input, memory, CUDA and placement checks.
+
+| Phase | Evidence required from the target host | Status in the existing runner |
+|---|---|---|
+| Allocation | Record host, GPU model, physical memory, eight assigned UUIDs, exclusivity, CPU affinity and actual Ray resources. | Checks for eight distinct assigned UUIDs present and idle at entry. Model and capacity need a separate receipt. |
+| Parse A, each ablation and B | For each of eight distinct physical UUIDs record the Ray actor and engine process, engine-ready event, and a positive count of completed inference requests on real pages. Map vLLM child processes to their owning actors. Summarize each device's busy time and peak VRAM over the same measured window including idle periods. | The launcher starts a one-second device sampler. A sampler failure can go unreported; verify the file covers the interval. The current extraction receipt records the requested UUID list and aggregate page outcomes. It lacks per-engine work attribution. |
+| Default C | Record placements and actual work for both the detector and OCR pools. Report how many of the eight assigned devices did extraction work. Keep a forced-spread trial separate if requested. | The documented native pools reserve 4.8 logical GPUs. Evidence from actual C page outputs and device telemetry is pending. |
+| Retrieval after each full job | Save the eight UUID/PID/vector-count entries, successful vector coverage and 1,347 scored judgments. Verify the owned GPU processes release after the final job as well as between phases. | Scorer enforces eight distinct UUID-bound embedding actors and validates every expected vector slot. Exact top-ten ranking runs on CPU after the embedding graph releases Ray. |
+
+Jacob reported an equivalent form of placement evidence for the table-enabled layout experiment: he mapped GPU processes to actors and reported active-window busy time ranging from 86% to 93% across all eight cards. His separate Parse PR documents fractional colocated Parse and embedding actors; its 99% busy figure comes from a **single-GPU** profile. Keep those clocks, graphs and claims labeled separately. [Table-enabled layout evidence](https://github.com/NVIDIA/NeMo-Retriever/pull/2867) · [Batched Parse evidence](https://github.com/NVIDIA/NeMo-Retriever/pull/2862)
+
 ## Settings and reporting
 
 At 112 available Ray CPUs and eight GPUs, the corrected CPU planner admitted 91 PDF rendering actors for Parse, eight local Parse replicas and 64 pages per Ray Parse batch. Each BF16 Parse engine has TP1, 128 sequences, 16,384 context, 16,384 batched tokens, 24 GiB KV and configured GPU utilization 0.30. Parse, draft, raster, prompt and generation details and exact pins are in [SETTINGS_AUDIT.md](SETTINGS_AUDIT.md).
