@@ -1,0 +1,13 @@
+diff --git a/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py b/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
+index 5b26cf3..fe28e0d 100644
+--- a/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
++++ b/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
+@@ -352,7 +352,7 @@ def _decode_page_image(page_image_b64: str) -> np.ndarray:
+     """Decode a base64 page image to an HWC uint8 numpy array."""
+     raw = base64.b64decode(page_image_b64)
+     with Image.open(io.BytesIO(raw)) as im:
+-        return np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
++        return np.asarray(im.convert("RGB"), dtype=np.uint8)
+ 
+ 
+ # ---------------------------------------------------------------------------

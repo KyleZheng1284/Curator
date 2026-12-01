@@ -1,0 +1,7 @@
+{
+  "main": {"commit":"3fcf048", "guard":false, "draft":"auto"},
+  "guard": {"commit":"7fe10fa", "guard":true, "draft":"auto"},
+  "rgb": {"commit":"f46623b", "guard":false, "draft":"auto"},
+  "draft16": {"commit":"3fcf048", "guard":false, "draft":16},
+  "stack": {"commit":"f46623b", "guard":true, "draft":16}
+}

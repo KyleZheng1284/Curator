@@ -1,0 +1,88 @@
+diff --git a/nemo_retriever/src/nemo_retriever/common/params/models.py b/nemo_retriever/src/nemo_retriever/common/params/models.py
+index 588e92e..645c176 100644
+--- a/nemo_retriever/src/nemo_retriever/common/params/models.py
++++ b/nemo_retriever/src/nemo_retriever/common/params/models.py
+@@ -708,9 +708,14 @@ class ParseParams(_ParamsModel):
+             raise ValueError("Parse top_k must be a positive integer or -1 to disable top-k filtering.")
+         return value
+ 
++    detect_repetition: bool = Field(default=False, description="Stop repeated token patterns in local single-pass Parse 3.5 vLLM generation.")
++
+     def _sampling_overrides(self) -> dict[str, Any]:
+         keys = ("temperature", "repetition_penalty", "top_k", "top_p", "seed", "max_tokens")
+-        return {key: getattr(self, key) for key in keys if getattr(self, key) is not None}
++        values = {key: getattr(self, key) for key in keys if getattr(self, key) is not None}
++        if self.detect_repetition:
++            values["detect_repetition"] = True
++        return values
+ 
+ 
+ class ExtractParams(_ParamsModel):
+@@ -870,6 +875,11 @@ class ExtractParams(_ParamsModel):
+                     model=self.nemotron_parse_model,
+                     invoke_url=self.nemotron_parse_invoke_url or self.invoke_url,
+                 )
++            if self.parse.detect_repetition and (
++                self.method != "nemotron_parse" or self.parse.mode != "single"
++                or self.nemotron_parse_invoke_url or self.invoke_url
++            ):
++                raise ValueError("Repetition detection requires local single-pass Nemotron Parse.")
+             if self.parse._sampling_overrides():
+                 endpoints = validate_nemotron_parse_endpoint_list(
+                     self.nemotron_parse_invoke_url or (self.invoke_url if not self.chart_routing else None)
+diff --git a/nemo_retriever/src/nemo_retriever/models/local/nemotron_parse35.py b/nemo_retriever/src/nemo_retriever/models/local/nemotron_parse35.py
+index 990f615..1deac50 100644
+--- a/nemo_retriever/src/nemo_retriever/models/local/nemotron_parse35.py
++++ b/nemo_retriever/src/nemo_retriever/models/local/nemotron_parse35.py
+@@ -101,12 +101,13 @@ class NemotronParse35(BaseModel):
+         self._device = torch.device(device)
+         if backend == "vllm" and (self._device.type != "cuda" or self._device.index not in (None, 0)):
+             raise ValueError('Parse 3.5 vLLM requires device="cuda" or "cuda:0" in the worker GPU set.')
+-        allowed_sampling = {"temperature", "top_k", "top_p", "repetition_penalty", "seed"}
++        allowed_sampling = {"temperature", "top_k", "top_p", "repetition_penalty", "seed", "detect_repetition"}
+         if sampling_params and (backend != "vllm" or set(sampling_params) - allowed_sampling):
+             raise ValueError(
+                 "sampling_params requires vllm and accepts temperature, top_k, top_p, repetition_penalty, seed."
+             )
+         self._sampling_params = dict(sampling_params or {})
++        self._detect_repetition = self._sampling_params.pop("detect_repetition", False)
+         self._backend = backend
+         self._hf_cache_dir = hf_cache_dir
+         self._task_prompt = task_prompt
+@@ -188,12 +189,20 @@ class NemotronParse35(BaseModel):
+             register_nemotron_parse35_vllm()
+             from vllm import SamplingParams
+ 
++            guard = {}
++            if self._detect_repetition:
++                from vllm.sampling_params import RepetitionDetectionParams
++
++                guard["repetition_detection"] = RepetitionDetectionParams(
++                    min_pattern_size=8, max_pattern_size=128, min_count=200
++                )
+             self._generation_config = SamplingParams(
+                 **{
+                     "temperature": 0,
+                     "top_k": 1,
+                     "repetition_penalty": 1.1,
+                     **self._sampling_params,
++                    **guard,
+                 },
+                 max_tokens=self._max_tokens,
+                 skip_special_tokens=False,
+diff --git a/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py b/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
+index a21a88c..5b26cf3 100644
+--- a/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
++++ b/nemo_retriever/src/nemo_retriever/operators/extract/parse/nemotron_parse.py
+@@ -741,6 +741,11 @@ def nemotron_parse_pages(
+         idx = batch_indices[pos]
+         try:
+             completion = _completion(*outcomes[pos])
++            if completion["finish_reason"] == "repetition":
++                all_meta[idx]["completion"] = _completion(*outcomes[pos], failed=True)
++                all_meta[idx]["raw_response"] = raw_text
++                all_meta[idx]["error"] = {"stage": "nemotron_parse", "type": "RepetitionStop", "message": "Generation stopped on repetition."}
++                continue
+             all_meta[idx]["completion"] = completion
+             if completion["status"] == "incomplete":
+                 logger.warning(
