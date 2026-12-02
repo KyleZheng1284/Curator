@@ -2,16 +2,28 @@
 
 Use this file to check who owns a change, what each checkout is validating, and which commit is ready to pick up. Each checkout keeps its own working branch. [PR #2624](https://github.com/NVIDIA-NeMo/Curator/pull/2624)
 
-## Current work
+The common cleanup base is `256c3a1a`. Use `review/2624-tracker` for this file.
 
-| Checkout | Working branch | Active work | Validation and handoff |
-| --- | --- | --- | --- |
-| Preparation | `review/2624-lean-in-place-v4` | Shared manifest admission for page planning, streaming merge, and final readback | Renderer commit `27d2a2a3` is shared and passed the 1,000-PDF CPU comparison in both subprocess modes. Manifest edge tests and the same 1,000-PDF replay are running. |
-| Independent validation | `review/2624-lean-next` | Broader cleanup, integration checks, and benchmarks | The previous benchmark belongs to `069e68df`. The next cleanup is under review. Record its exact commit and test results before handing it back. |
+## Preparation session
 
-## Integration
+Working branch `review/2624-lean-in-place-v4` at `e50a983d`. Updated at 2026-12-02 20:46 UTC.
 
-1. The preparation checkout owns manifest admission and single-open PDF rendering. The independent checkout can continue benchmarking its own candidate and compare the shared commits at its next checkpoint.
-2. Before taking an overlapping change, compare the two diffs and pick one implementation for that area. Record the chosen commit in the table.
-3. After a validation run, update your row with the candidate commit, workload, result, and what the other checkout can pick up. Keep benchmark claims tied to the commit that ran.
-4. To share a tracker update, fetch the latest `review/2624-tracker`, edit your row, and push a normal fast-forward update. If someone else published first, bring in that update before retrying.
+| Project | State and evidence | Next handoff |
+| --- | --- | --- |
+| Single-open PDF rendering | `27d2a2a3` is shared. Both subprocess modes matched the frozen 1,000-PDF renders. | Compare the renderer diffs before selecting one implementation for integration. |
+| Shared manifest admission | `e50a983d` is shared. The planner, merger, and readback use the same rules. All frozen 1,000-PDF packing, renders, reassembly, and both readback paths matched. 753 CPU tests and 44 launcher tests passed. | Compare this commit with the RTX implementation before integrating the manifest changes. |
+
+## Eight-RTX session
+
+Working branch `review/2624-lean-next`, reported cleanup tip `c36b8812`. Benchmark candidate `56d69ff6`. Status reported at 2026-12-02 20:42 UTC.
+
+| Project | State and evidence | Next handoff |
+| --- | --- | --- |
+| Broader cleanup | The independent branch has 1,758 fewer net lines than the PR head. All 21,288 render outputs and persisted-output checks on 444 saved-response pages matched. | Publish the exact candidate and final test results for integration. |
+| Throughput and retrieval | Both four-GPU crossover waves finished on `dc21333c` and `56d69ff6`. The eight-GPU comparison is running, with retrieval validation queued. | Record the final timing and evaluation receipts against those exact commits. |
+
+## Handoffs
+
+- The two overlapping areas are single-open rendering and manifest validation. The preparation session published `27d2a2a3` and `e50a983d`. Compare both implementations against `256c3a1a` and choose one per area before combining branches.
+- Each session updates its own section at a milestone with the UTC time, exact SHA, workload, result, and next owner. Run the relevant checks again on any combined candidate.
+- Fetch the latest `review/2624-tracker` before editing. Commit only this file to the tracker branch and keep active code and benchmarks on their own branches. The preparation session publishes updates while the RTX checkout has read access.
