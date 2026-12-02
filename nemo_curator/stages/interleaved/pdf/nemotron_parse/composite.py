@@ -251,6 +251,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 manifest_path=self.manifest_path if self.stream_page_tasks else None,
                 max_pdfs=self.max_pdfs,
                 file_name_field=self.file_name_field,
+                file_names_field=self.file_names_field,
+                url_field=self.url_field,
             )
             self._configure_page_budget()
 

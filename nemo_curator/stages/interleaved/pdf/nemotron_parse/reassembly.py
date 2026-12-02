@@ -94,6 +94,8 @@ class PDFDocumentMergeStage(ProcessingStage[InterleavedBatch, InterleavedBatch])
     manifest_path: str | None = field(default=None, kw_only=True)
     max_pdfs: int | None = field(default=None, kw_only=True)
     file_name_field: str = field(default="file_name", kw_only=True)
+    file_names_field: str = field(default="cc_pdf_file_names", kw_only=True)
+    url_field: str = field(default="url", kw_only=True)
     _admitted: frozenset[str] | None = field(default=None, init=False, repr=False)
     _held: dict[str, tuple[int, dict[int, InterleavedBatch]]] = field(default_factory=dict, init=False, repr=False)
     _merged: set[str] = field(default_factory=set, init=False, repr=False)
@@ -105,10 +107,12 @@ class PDFDocumentMergeStage(ProcessingStage[InterleavedBatch, InterleavedBatch])
         return ["data"], []
 
     @property
-    def required_finalizer(self) -> str | tuple[str, str, int | None, str]:
+    def required_finalizer(self) -> str | tuple[str, str, int | None, str, str, str]:
         if self.manifest_path is None:
             return "pdf_page_budget_validation"
-        return output_inventory_scope(self.manifest_path, self.max_pdfs, self.file_name_field)
+        return output_inventory_scope(
+            self.manifest_path, self.max_pdfs, self.file_name_field, self.file_names_field, self.url_field
+        )
 
     def ray_stage_spec(self) -> dict[str, Any]:
         if self.manifest_path is None:
@@ -125,10 +129,10 @@ class PDFDocumentMergeStage(ProcessingStage[InterleavedBatch, InterleavedBatch])
         if self.manifest_path is None:
             return [self._merge(tasks)]
         if self._admitted is None:
-            self._admitted = frozenset(
-                doc["document_id"]
-                for doc in iter_manifest_documents(self.manifest_path, self.max_pdfs, self.file_name_field)
+            admitted = iter_manifest_documents(
+                self.manifest_path, self.max_pdfs, self.file_name_field, self.file_names_field, self.url_field
             )
+            self._admitted = frozenset(identity["document_id"] for _, identity, _ in admitted)
         documents = []
         for task in tasks:
             chunk = task._metadata["pdf_chunk"]

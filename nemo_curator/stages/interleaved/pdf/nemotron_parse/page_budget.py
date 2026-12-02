@@ -108,34 +108,57 @@ def selected_pages(entry: dict[str, Any]) -> list[int]:
     return list(range(count))
 
 
-def iter_manifest_documents(
-    manifest_path: str, max_pdfs: int | None, file_name_field: str
-) -> Iterator[dict[str, Any]]:
-    """Yield admitted identities without materializing every document's page selection."""
-    seen, samples = set(), set()
+def iter_manifest_records(manifest_path: str) -> Iterator[dict[str, Any]]:
+    """Read nonempty lines from a PDF manifest in order."""
     with open(manifest_path) as manifest:
-        for line in manifest:
-            if not line.strip():
-                continue
-            entry = json.loads(line)
-            identity = document_identity(entry)
-            key = identity["document_id"]
-            sample = entry[file_name_field].rsplit(".", 1)[0]
-            if key in seen or sample in samples:
-                msg = "Duplicate document or ambiguous sample_id in expected inventory"
-                raise ValueError(msg)
-            seen.add(key)
-            samples.add(sample)
-            yield {**identity, "entry": entry, "sample": sample}
-            if max_pdfs is not None and len(seen) == max_pdfs:
-                break
+        yield from (json.loads(line) for line in map(str.strip, manifest) if line)
+
+
+def manifest_pdf_entry(
+    record: dict[str, Any], file_name_field: str, file_names_field: str, url_field: str
+) -> dict[str, Any]:
+    """Normalize configured filename and URL fields for a single PDF."""
+    aliases = (file_name_field, file_names_field, url_field, "file_name", "url")
+    extra = {key: value for key, value in record.items() if key not in aliases}
+    return {"file_name": record[file_name_field], "url": record.get(url_field, ""), **extra}
+
+
+def iter_manifest_documents(
+    manifest_path: str, max_pdfs: int | None, file_name_field: str, file_names_field: str, url_field: str
+) -> Iterator[tuple[dict[str, Any], dict[str, str], str]]:
+    """Yield page-budget entries, source identities and sample IDs in manifest order."""
+    if max_pdfs is not None and (not isinstance(max_pdfs, int) or max_pdfs < 0):
+        msg = "Page-budget max_pdfs must be a nonnegative integer"
+        raise ValueError(msg)
+    seen, samples = set(), set()
+    for record in iter_manifest_records(manifest_path):
+        if not isinstance(record, dict) or file_names_field in record:
+            msg = "Page budgeting requires one counted, versioned PDF per manifest record"
+            raise ValueError(msg)
+        filename = record.get(file_name_field)
+        if not isinstance(filename, str) or not filename:
+            msg = f"Page-budget manifest record lacks a nonempty {file_name_field!r}"
+            raise ValueError(msg)
+        entry = manifest_pdf_entry(record, file_name_field, file_names_field, url_field)
+        identity = document_identity(entry)
+        key = identity["document_id"]
+        sample = filename.rsplit(".", 1)[0]
+        if key in seen or sample in samples:
+            msg = f"Duplicate document or ambiguous sample_id: {filename!r}"
+            raise ValueError(msg)
+        seen.add(key)
+        samples.add(sample)
+        yield entry, identity, sample
+        if max_pdfs == len(seen):
+            break
 
 
 def output_inventory_scope(
-    manifest_path: str, max_pdfs: int | None, file_name_field: str
-) -> tuple[str, str, int | None, str]:
+    manifest_path: str, max_pdfs: int | None, file_name_field: str, file_names_field: str, url_field: str
+) -> tuple[str, str, int | None, str, str, str]:
     """Identify the finalizer for the same manifest selection."""
-    return ("pdf_page_budget_validation", str(Path(manifest_path).resolve()), max_pdfs, file_name_field)
+    path = str(Path(manifest_path).resolve())
+    return "pdf_page_budget_validation", path, max_pdfs, file_name_field, file_names_field, url_field
 
 
 def validate_chunk_pages(chunk: dict[str, Any], pages: list[dict[str, Any]]) -> None:

@@ -264,6 +264,7 @@ def create_nemotron_parse_pdf_pipeline(
                 stream_page_tasks=stream_page_tasks,
                 max_pdfs=args.max_pdfs,
                 file_name_field=args.file_name_field,
+                file_names_field=args.file_names_field,
                 url_field=args.url_field,
             )
         )

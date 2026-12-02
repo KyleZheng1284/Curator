@@ -360,14 +360,15 @@ def test_real_ray_incomplete_unlisted_document_fails_even_when_expected_outputs_
         RayDataExecutor().execute(_page_output_stages(tmp_path, manifest), initial_tasks=chunks)
 
 
-def test_streaming_merge_requires_final_validation_of_the_same_manifest_selection(tmp_path: Path):
+@pytest.mark.parametrize("mismatch", [{"max_pdfs": 1}, {"file_names_field": "files"}, {"url_field": "source_url"}])
+def test_streaming_merge_requires_final_validation_of_the_same_manifest_selection(tmp_path: Path, mismatch: dict):
     manifest, _ = partition(tmp_path, [{"file_name": "expected.pdf", "num_pages": 2}])
     merge, writer, _ = _page_output_stages(tmp_path, manifest)
-    shorter = PDFPageBudgetValidationStage(
-        manifest_path=str(manifest), expected_output_version=TEST_OUTPUT_VERSION, max_pdfs=1
+    other_selection = PDFPageBudgetValidationStage(
+        manifest_path=str(manifest), expected_output_version=TEST_OUTPUT_VERSION, **mismatch
     )
     with pytest.raises(ValueError, match="Required final driver validation is missing"):
-        RayDataExecutor().execute([merge, writer, shorter])
+        RayDataExecutor().execute([merge, writer, other_selection])
 
 
 @pytest.mark.usefixtures("shared_ray_client")

@@ -699,8 +699,9 @@ bytes. `source_version` is caller-declared provenance; Curator does not automati
 verify the PDF hash. Keep each input file immutable throughout all chunk reads.
 The canonical locator and source version determine `document_id`; changing the task
 budget does not rename it. Duplicate document identities and ambiguous
-`sample_id` values are rejected. Grouped filename-list records are not supported
-in this mode.
+`sample_id` values are rejected. Each record must omit the configured
+`file_names_field`. With `max_pdfs` set to a positive integer, Curator uses the
+first that many records. `None` and `0` read the full manifest.
 
 Page mode also requires `page_budget_extraction_config`, supplied as JSON through
 `--page-budget-extraction-config`. Its schema is `pdf-page-extraction.v1`, with

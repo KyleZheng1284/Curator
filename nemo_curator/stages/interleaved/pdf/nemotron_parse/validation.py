@@ -196,6 +196,7 @@ def validate_page_budget_outputs(  # noqa: PLR0913
     expected_output_version: str,
     max_pdfs: int | None = None,
     file_name_field: str = "file_name",
+    file_names_field: str = "cc_pdf_file_names",
     url_field: str = "url",
     stream_page_tasks: bool = False,
 ) -> dict[str, Any]:
@@ -210,9 +211,10 @@ def validate_page_budget_outputs(  # noqa: PLR0913
     """
     _check_output_version(expected_output_version)
     validate_boolean_flags(stream_page_tasks=stream_page_tasks)
+    documents = iter_manifest_documents(manifest_path, max_pdfs, file_name_field, file_names_field, url_field)
     expected = {
-        doc["document_id"]: {**doc, "pages": selected_pages(doc["entry"])}
-        for doc in iter_manifest_documents(manifest_path, max_pdfs, file_name_field)
+        identity["document_id"]: (entry, identity, sample_id, selected_pages(entry))
+        for entry, identity, sample_id in documents
     }
     failed = successful = 0
     if len(output_paths) != len(set(output_paths)):
@@ -235,13 +237,14 @@ def validate_page_budget_outputs(  # noqa: PLR0913
             if wanted is None:
                 msg = f"Unexpected or duplicate delivered PDF: {key}"
                 raise ValueError(msg)
-            url = wanted["entry"].get(url_field, "")
+            entry, identity, sample_id, pages = wanted
+            url = entry["url"]
             if (
-                any(provenance[field] != wanted[field] for field in ("source_locator", "source_version"))
-                or provenance["selection_sha256"] != identity_digest(wanted["pages"])
-                or receipt["pages"] != wanted["pages"]
-                or receipt["sample_id"] != wanted["sample"]
-                or receipt["pdf_name"] != wanted["entry"][file_name_field]
+                any(provenance[field] != identity[field] for field in ("source_locator", "source_version"))
+                or provenance["selection_sha256"] != identity_digest(pages)
+                or receipt["pages"] != pages
+                or receipt["sample_id"] != sample_id
+                or receipt["pdf_name"] != entry["file_name"]
                 or info["url"] != url
                 or any(observed != url for observed in receipt["urls"])
             ):
@@ -273,6 +276,7 @@ class PDFPageBudgetValidationStage(ProcessingStage[FileGroupTask, FileGroupTask]
     max_pdfs: int | None = None
     file_name_field: str = "file_name"
     url_field: str = "url"
+    file_names_field: str = field(default="cc_pdf_file_names", kw_only=True)
     stream_page_tasks: bool = field(default=False, kw_only=True)
     name: str = "pdf_page_budget_validation"
     is_resumable: bool = False
@@ -282,8 +286,10 @@ class PDFPageBudgetValidationStage(ProcessingStage[FileGroupTask, FileGroupTask]
         _check_output_version(self.expected_output_version)
 
     @property
-    def finalizes_scope(self) -> tuple[str, str, int | None, str]:
-        return output_inventory_scope(self.manifest_path, self.max_pdfs, self.file_name_field)
+    def finalizes_scope(self) -> tuple[str, str, int | None, str, str, str]:
+        return output_inventory_scope(
+            self.manifest_path, self.max_pdfs, self.file_name_field, self.file_names_field, self.url_field
+        )
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -308,6 +314,7 @@ class PDFPageBudgetValidationStage(ProcessingStage[FileGroupTask, FileGroupTask]
             expected_output_version=self.expected_output_version,
             max_pdfs=self.max_pdfs,
             file_name_field=self.file_name_field,
+            file_names_field=self.file_names_field,
             url_field=self.url_field,
             stream_page_tasks=self.stream_page_tasks,
         )

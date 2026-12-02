@@ -14,11 +14,13 @@ import pytest
 
 from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse import validation
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.reassembly import PDFDocumentMergeStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.validation import (
     PDFPageBudgetValidationStage,
     validate_page_budget_outputs,
 )
+from nemo_curator.tasks import EmptyTask
 from tests.stages.interleaved.pdf.nemotron_parse._page_budget_helpers import TEST_OUTPUT_VERSION, partition, project
 
 validate_outputs = partial(validate_page_budget_outputs, expected_output_version=TEST_OUTPUT_VERSION)
@@ -110,15 +112,60 @@ def test_duplicate_delivered_documents_fail(tmp_path: Path):
         validate_outputs(str(manifest), [paths[0]] * 2)
 
 
-def test_readback_resolves_configured_columns_from_the_original_record(tmp_path: Path):
+@pytest.mark.parametrize("max_pdfs", [None, 0, 1])
+def test_page_budget_stages_read_configured_columns_and_limit(tmp_path: Path, max_pdfs: int | None):
     manifest, paths = output_paths(tmp_path)
     records = [json.loads(line) for line in manifest.read_text().splitlines()]
     for record in records:
         record["local_name"] = record["file_name"]
         record["file_name"] = record.pop("url")
-    manifest.write_text("".join(json.dumps(record) + "\n" for record in records))
-    result = validate_outputs(str(manifest), paths, file_name_field="local_name", url_field="file_name")
+    if max_pdfs == 1:
+        records[1] = {"local_names": ["ignored.pdf"]}
+        paths = paths[:1]
+    manifest.write_text("\n" + "".join(f"\u00a0{json.dumps(record)}\n\n" for record in records))
+    options = {
+        "manifest_path": str(manifest),
+        "max_pdfs": max_pdfs,
+        "file_name_field": "local_name",
+        "file_names_field": "local_names",
+        "url_field": "file_name",
+    }
+    tasks = PDFPartitioningStage(pages_per_task=2, **options).process(EmptyTask())
+    merger = PDFDocumentMergeStage(**options)
+    merged = [document for task in tasks for document in merger.process_batch(project(task))]
+    result = validate_outputs(output_paths=paths, **options)
     assert result["coverage_passed"]
+    assert result["documents"] == len(merged) == len(paths)
+    assert result["pages"] == (4 if max_pdfs == 1 else 5)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "max_pdfs", "error"),
+    [
+        ({"local_names": ["other.pdf"]}, None, "one counted, versioned PDF"),
+        ({"local_name": ""}, None, "lacks a nonempty"),
+        ({"local_name": 123}, None, "lacks a nonempty"),
+        ({}, -1, "max_pdfs must be a nonnegative integer"),
+    ],
+)
+def test_page_budget_stages_reject_the_same_invalid_manifest(
+    tmp_path: Path, overrides: dict, max_pdfs: int | None, error: str
+):
+    manifest, (task,) = partition(tmp_path, [{"file_name": "a.pdf", "num_pages": 1}])
+    row = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**row, "local_name": "a.pdf", **overrides}) + "\n")
+    options = {
+        "manifest_path": str(manifest),
+        "max_pdfs": max_pdfs,
+        "file_name_field": "local_name",
+        "file_names_field": "local_names",
+    }
+    with pytest.raises(ValueError, match=error):
+        PDFPartitioningStage(pages_per_task=64, **options).process(EmptyTask())
+    with pytest.raises(ValueError, match=error):
+        PDFDocumentMergeStage(**options).process_batch(project(task))
+    with pytest.raises(ValueError, match=error):
+        validate_outputs(output_paths=[], **options)
 
 
 def test_persisted_page_omission_is_rejected_independently(tmp_path: Path):
