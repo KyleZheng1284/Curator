@@ -26,10 +26,13 @@ import json
 import os
 import re
 import zipfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from PIL import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
@@ -113,6 +116,7 @@ def render_pdf_pages(  # noqa: PLR0913
     *,
     page_indices: list[int] | None = None,
     check_blank: bool = False,
+    report_page_count: Callable[[int | None], None] | None = None,
 ) -> list[Image.Image | None]:
     """Render PDF pages to PIL images using pypdfium2.
 
@@ -133,34 +137,50 @@ def render_pdf_pages(  # noqa: PLR0913
     When ``page_indices`` is unset, list indexes stay equal to physical page
     indexes. When it is set, results follow the requested order and callers
     retain the supplied indexes alongside them.
+
+    Report the physical page count before drawing the range when requested.
+    An unreadable document reports None.
     """
     import pypdfium2 as pdfium
 
     images: list[Image.Image] = []
     doc = None
     try:
-        doc = pdfium.PdfDocument(pdf_bytes)
-        base_scale = dpi / 72.0
-        indexes = range(min(len(doc), max_pages)) if page_indices is None else page_indices
-        for page_num in indexes:
-            img = _render_page(doc, page_num, base_scale, max_size)
-            if check_blank and img is not None and img.getextrema() == ((255, 255),) * 3:
-                # A white raster may still contain an invisible text layer.
-                try:
-                    with contextlib.closing(doc[page_num]) as page, contextlib.closing(page.get_textpage()) as layer:
-                        img.info["verified_blank"] = layer.count_chars() == 0
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Could not verify blank PDF page {}: {}", page_num, exc)
-            if img is not None or keep_failed:
-                images.append(img)
-    except Exception as e:  # noqa: BLE001
-        # Encrypted and truncated PDFs fail here, in PdfDocument(). Callers treat
-        # an empty render as "no pages", so without this the file is dropped with
-        # no record of why.
-        logger.warning(f"Failed to read PDF document: {type(e).__name__}: {e}")
-    with contextlib.suppress(Exception):
+        try:
+            doc = pdfium.PdfDocument(pdf_bytes)
+            page_count = len(doc) if page_indices is None or report_page_count is not None else 0
+        except Exception as e:  # noqa: BLE001 - An encrypted or truncated file may fail to open.
+            if report_page_count is not None:
+                report_page_count(None)
+            logger.warning(f"Failed to read PDF document: {type(e).__name__}: {e}")
+            return images
+
+        if report_page_count is not None:
+            report_page_count(page_count)
+
+        try:
+            base_scale = dpi / 72.0
+            indexes = range(min(page_count, max_pages)) if page_indices is None else page_indices
+            for page_num in indexes:
+                img = _render_page(doc, page_num, base_scale, max_size)
+                if check_blank and img is not None and img.getextrema() == ((255, 255),) * 3:
+                    # A white raster may still contain an invisible text layer.
+                    try:
+                        with (
+                            contextlib.closing(doc[page_num]) as page,
+                            contextlib.closing(page.get_textpage()) as layer,
+                        ):
+                            img.info["verified_blank"] = layer.count_chars() == 0
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Could not verify blank PDF page {}: {}", page_num, exc)
+                if img is not None or keep_failed:
+                    images.append(img)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Failed to read PDF document: {type(e).__name__}: {e}")
+    finally:
         if doc is not None:
-            doc.close()
+            with contextlib.suppress(Exception):
+                doc.close()
     return images
 
 

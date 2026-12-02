@@ -231,7 +231,7 @@ def test_render_child_crash_returns_without_waiting_full_timeout(monkeypatch: py
     import time
 
     stage = preprocess.PDFPreprocessStage(retain_failures=True)
-    monkeypatch.setattr(preprocess, "render_pdf_pages", lambda *_a, **_k: os._exit(2))
+    monkeypatch.setattr(preprocess, "render_pdf_range", lambda *_a, **_k: os._exit(2))
     started = time.monotonic()
     pages, timed_out, count = stage._render_once(blank_pdf([(220, 170)] * 3), [2])
     assert pages == []
@@ -251,7 +251,7 @@ def test_result_of_a_child_that_exits_between_parent_checks_is_kept(
     expected, _, _ = stage._render_once(blank_pdf([(220, 170)] * 3), [0])
     fork = multiprocessing.get_context("fork")
     release = fork.Event()
-    render = preprocess.render_pdf_pages
+    render = preprocess.render_pdf_range
     result = fork.Queue()
     get = result.get
     observed = SimpleNamespace(child=None, empty_poll=False, resume_at=0.0)
@@ -292,14 +292,17 @@ def test_result_of_a_child_that_exits_between_parent_checks_is_kept(
     queues = iter([result, fork.Queue()])
     context = SimpleNamespace(Queue=queues.__next__, Process=process)
     monkeypatch.setattr(preprocess.multiprocessing, "get_context", lambda *_args: context)
-    monkeypatch.setattr(preprocess, "render_pdf_pages", render_when_released)
+    monkeypatch.setattr(preprocess, "render_pdf_range", render_when_released)
     observed.resume_at = time.monotonic() + 1.05 if past_deadline else 0.0
     pages, timed_out, _ = stage._render_once(blank_pdf([(220, 170)] * 3), [0], timeout_s=1)
     assert not timed_out
     assert [page.tobytes() for page in pages] == [page.tobytes() for page in expected]
 
 
-def test_live_render_child_past_the_deadline_times_out_and_is_reaped(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("expected_count", [None, 3])
+def test_live_render_child_past_the_deadline_times_out_and_is_reaped(
+    monkeypatch: pytest.MonkeyPatch, expected_count: int | None
+):
     fork = multiprocessing.get_context("fork")
     children = []
 
@@ -309,12 +312,12 @@ def test_live_render_child_past_the_deadline_times_out_and_is_reaped(monkeypatch
 
     context = SimpleNamespace(Queue=fork.Queue, Process=process)
     monkeypatch.setattr(preprocess.multiprocessing, "get_context", lambda *_args: context)
-    monkeypatch.setattr(preprocess, "render_pdf_pages", lambda *_a, **_k: time.sleep(60))
+    monkeypatch.setattr(utils, "_render_page", lambda *_a, **_k: time.sleep(60))
     started = time.monotonic()
     result = preprocess.PDFPreprocessStage(retain_failures=True)._render_once(
-        blank_pdf([(220, 170)] * 3), [2], timeout_s=0.3
+        blank_pdf([(220, 170)] * 3), [2], expected_page_count=expected_count, timeout_s=0.3
     )
-    assert result == ([], True, None)
+    assert result == ([], True, expected_count)
     assert time.monotonic() - started < 5
     (child,) = children
     assert child.exitcode == -signal.SIGKILL

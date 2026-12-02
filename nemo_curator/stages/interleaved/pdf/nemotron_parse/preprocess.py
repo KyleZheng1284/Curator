@@ -37,7 +37,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse._pdf_renderer import (
     PersistentPdfRenderer,
     RenderWorkerUnavailableError,
     check_cancel,
-    pdf_page_count,
+    render_pdf_range,
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.page_budget import (
     ExtractionConfigMismatchError,
@@ -50,7 +50,6 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
-    render_pdf_pages,
 )
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import FileGroupTask, InterleavedBatch
@@ -58,6 +57,8 @@ from nemo_curator.tasks import FileGroupTask, InterleavedBatch
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable
+
+    from nemo_curator.stages.interleaved.pdf.nemotron_parse._pdf_renderer import RenderOptions, RenderResult
 
 
 _PAGE_RENDER_ERROR = json.dumps({"stage": "render_pdf", "type": "RenderError", "message": "Page rendering failed"})
@@ -243,22 +244,22 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         timeout_s: float | None = None,
         expected_page_count: int | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[list[Image.Image | None], bool, int | None]:
+    ) -> RenderResult:
         check_cancel(cancel_event)
         timeout_s = self._RENDER_TIMEOUT_S if timeout_s is None else timeout_s
         deadline = time.monotonic() + timeout_s
+        options = (
+            self.dpi,
+            self.max_pages,
+            self.raster_max_size,
+            self.retain_failures or page_indices is not None,
+            page_indices,
+            page_indices is None or expected_page_count is not None,
+            self._check_blank,
+        )
         if self.persistent_rendering and os.name == "posix":
             if self._persistent_renderer is None:
                 self._persistent_renderer = PersistentPdfRenderer()
-            options = (
-                self.dpi,
-                self.max_pages,
-                self.raster_max_size,
-                self.retain_failures or page_indices is not None,
-                page_indices,
-                page_indices is None or expected_page_count is not None,
-                self._check_blank,
-            )
             try:
                 return self._persistent_renderer.render(pdf_bytes, options, deadline, cancel_event)
             except RenderWorkerUnavailableError as error:
@@ -266,45 +267,26 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 # Forking the fallback must not keep the persistent worker's
                 # owner-liveness pipe open.
                 self._persistent_renderer.close()
-        return self._render_once_fresh(
-            pdf_bytes,
-            page_indices,
-            deadline=deadline,
-            expected_page_count=expected_page_count,
-            cancel_event=cancel_event,
-        )
+        return self._render_once_fresh(pdf_bytes, options, deadline=deadline, cancel_event=cancel_event)
 
+    @staticmethod
     def _render_once_fresh(  # noqa: C901
-        self,
-        pdf_bytes: bytes,
-        page_indices: list[int] | None,
-        *,
-        deadline: float,
-        expected_page_count: int | None,
-        cancel_event: threading.Event | None,
-    ) -> tuple[list[Image.Image | None], bool, int | None]:
+        pdf_bytes: bytes, options: RenderOptions, *, deadline: float, cancel_event: threading.Event | None
+    ) -> RenderResult:
         """Render one window, always closing queues and reaping its child."""
         check_cancel(cancel_event)
         if time.monotonic() >= deadline:
             return [], True, None
         ctx = multiprocessing.get_context("fork")
-        count_pages = page_indices is None or expected_page_count is not None
+        *_, count_pages, _check_blank = options
 
         def _worker() -> None:
+            def report_count(count: int | None) -> None:
+                if count is not None:
+                    page_count_q.put(count)
+
             try:
-                if count_pages:
-                    page_count_q.put(pdf_page_count(pdf_bytes))
-                result_q.put(
-                    render_pdf_pages(
-                        pdf_bytes,
-                        dpi=self.dpi,
-                        max_pages=self.max_pages,
-                        max_size=self.raster_max_size,
-                        keep_failed=self.retain_failures or page_indices is not None,
-                        page_indices=page_indices,
-                        **({"check_blank": True} if self._check_blank else {}),
-                    )
-                )
+                result_q.put(render_pdf_range(pdf_bytes, options, report_count))
             except Exception:  # noqa: BLE001
                 result_q.put([])
 

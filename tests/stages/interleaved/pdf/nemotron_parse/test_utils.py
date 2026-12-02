@@ -153,6 +153,34 @@ class TestImageToBytes:
 
 
 class TestRenderPdfPages:
+    def test_counts_and_renders_the_same_open_document(self, monkeypatch: pytest.MonkeyPatch):
+        import pypdfium2
+
+        pdf = blank_pdf([(100, 100)] * 3)
+        opened = []
+        counts = []
+        open_doc = pypdfium2.PdfDocument
+        render = utils._render_page
+
+        def open_once(data: bytes) -> pypdfium2.PdfDocument:
+            document = open_doc(data)
+            opened.append(document)
+            return document
+
+        def render_after_count(
+            document: pypdfium2.PdfDocument, page: int, scale: float, max_size: tuple[int, int] | None
+        ) -> Image.Image | None:
+            assert counts == [3]
+            assert opened == [document]
+            return render(document, page, scale, max_size)
+
+        monkeypatch.setattr(pypdfium2, "PdfDocument", open_once)
+        monkeypatch.setattr(utils, "_render_page", render_after_count)
+        pages = render_pdf_pages(pdf, page_indices=[2, 0], report_page_count=counts.append)
+        assert len(pages) == 2
+        assert len(opened) == 1
+        assert opened[0].raw is None
+
     def test_keep_failed_preserves_physical_page_indexes(self, monkeypatch: pytest.MonkeyPatch):
         pdf = blank_pdf([(100, 100)] * 3)
         page = Image.new("RGB", (10, 10))

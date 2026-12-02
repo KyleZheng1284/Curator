@@ -19,11 +19,15 @@ import threading
 import time
 import weakref
 from importlib.metadata import PackageNotFoundError, distribution, version
+from typing import TYPE_CHECKING
 
 from loguru import logger
 from PIL import Image
 
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import render_pdf_pages
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DEFAULT_RASTER_MAX_SIZE = (1664, 2048)
 _FRAME = struct.Struct("!Q")
@@ -167,11 +171,22 @@ def _owner_watch(read_fd: int) -> None:
     os._exit(0)
 
 
-def pdf_page_count(pdf: bytes) -> int:
-    import pypdfium2 as pdfium
-
-    with contextlib.closing(pdfium.PdfDocument(pdf)) as document:
-        return len(document)
+def render_pdf_range(
+    pdf: bytes, options: RenderOptions, report_count: Callable[[int | None], None]
+) -> list[Image.Image | None]:
+    dpi, max_pages, max_size, keep_failed, indexes, count_pages, check_blank = options
+    if not count_pages:
+        report_count(None)
+    return render_pdf_pages(
+        pdf,
+        dpi=dpi,
+        max_pages=max_pages,
+        max_size=max_size,
+        keep_failed=keep_failed,
+        page_indices=indexes,
+        check_blank=check_blank,
+        report_page_count=report_count if count_pages else None,
+    )
 
 
 def _wrapper_version() -> str | None:
@@ -245,33 +260,18 @@ def _reset_pdfium_library() -> None:
 def _serve(sock_fd: int, owner_fd: int) -> None:
     threading.Thread(target=_owner_watch, args=(owner_fd,), daemon=True).start()
     with socket.socket(fileno=sock_fd) as sock:
+
+        def report_count(count: int | None) -> None:
+            sock.sendall(_COUNT.pack(-1 if count is None else count))
+
         served = False
         while payload := _read_frame(sock):
             if served:
                 _reset_pdfium_library()
             # The socket is inherited directly from our owner.
             pdf, options = pickle.loads(payload)  # noqa: S301
-            dpi, max_pages, max_size, keep_failed, indexes, count_pages, check_blank = options
-            count = None
-            pages: list[Image.Image | None] = []
-            try:
-                if count_pages:
-                    count = pdf_page_count(pdf)
-            except Exception:  # noqa: BLE001
-                sock.sendall(_COUNT.pack(-1))
-            else:
-                sock.sendall(_COUNT.pack(-1 if count is None else count))
-                pages = render_pdf_pages(
-                    pdf,
-                    dpi=dpi,
-                    max_pages=max_pages,
-                    max_size=max_size,
-                    keep_failed=keep_failed,
-                    page_indices=indexes,
-                    check_blank=check_blank,
-                )
-            _send_pages(sock, pages)
-            del payload, pdf, pages
+            _send_pages(sock, render_pdf_range(pdf, options, report_count))
+            del payload, pdf
             served = True
 
 
