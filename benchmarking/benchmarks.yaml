@@ -1652,8 +1652,7 @@ entries:
         max_value: 716109
 
 
-  # Enable after the benchmark environment has the Parse 3.5 repository
-  # and has measured its requirement bands on the target hardware.
+  # Enabled by the 4xGB200-64CPU profile.
   - name: nemotron_parse_35_pdf_inference_server_dynamo
     enabled: false
     script: nemotron_parse_pdf_benchmark.py

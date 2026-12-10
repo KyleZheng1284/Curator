@@ -370,21 +370,11 @@ Expose the model repository and the native template's absolute installed path on
 For the Python compatibility frontend, `dynamo_chat_processor="vllm"` selects both its processor and the matching Python template.
 To set frontend renderer or cache options before startup, use a build with [Dynamo's forwarding fix](https://github.com/ai-dynamo/dynamo/pull/17797):
 
-```python
-from nemo_curator.stages.interleaved.pdf.nemotron_parse import create_nemotron_parse_inference_server
-
-server = create_nemotron_parse_inference_server(
-    backend="dynamo",
-    model_path="/models/parse35",
-    nemotron_parse_path="/models/parse35",
-    dynamo_chat_processor="vllm",
-)
-server.backend.router.router_kwargs.update(renderer_num_workers=4, mm_processor_cache_gb=0)
-```
-
-Start the server with `with server:`. Put frontend options in `router_kwargs`. Model workers use `engine_kwargs`. Here `0` disables the multimodal processor cache.
-Omitted values use vLLM defaults. Renderer workers are separate from multimodal executor workers. Dynamo 1.4.2, 1.6.1 and 1.6.2 lack the forwarding fix.
-Qualify a patched build and measure the effect on your workload.
+In the [managed server example](#migrate-from-in-process-parse), pass `dynamo_chat_processor="vllm"` and keep the
+server unstarted while setting `server.backend.router.router_kwargs.update(renderer_num_workers=4, mm_processor_cache_gb=0)`.
+Then start it with `with server:`. Use `engine_kwargs` for model workers. A 0 GiB cache disables it.
+Omitted options use vLLM defaults. Renderer and multimodal executor workers are separate. Dynamo 1.4.2, 1.6.1
+and 1.6.2 lack the forwarding fix. Qualify the patched build on your workload.
 
 ### Reuse Rendered PNG Bytes
 
@@ -417,14 +407,11 @@ Legitimate repeated table cells can trigger the guard. Compare the affected page
 
 ### Recover Partial Pages
 
-On an external single-pass page-budget run, enable [repetition detection](#stop-repeated-output), set `--model-path`
-to the served checkpoint’s local directory containing `tokenizer.json` on every worker, and add
-`"page_recovery": "strict-v1"` to the extraction JSON’s `projection` object. Omit it for default handling.
-
-An entirely white RGB page bypasses inference only when PDFium confirms zero text characters. For a repetition stop,
-Curator trims a confirmed repeating suffix and validates the remaining body. At the token limit it validates the
-response as received. Recovery makes no further request. `page_outcomes` flags accepted partial content as incomplete.
-Responses that fail validation remain failed pages.
+For external single-pass page tasks, enable [repetition detection](#stop-repeated-output), point `--model-path`
+to the served checkpoint with local `tokenizer.json` on each worker, and set `"page_recovery": "strict-v1"` in
+`projection`. Inference skips white RGB pages when PDFium confirms zero text characters. Recovery validates the
+response after trimming a confirmed repeating suffix or as received at the token limit, with no additional request.
+`page_outcomes` flags accepted partial content. Other invalid responses remain failed pages.
 
 ### Page-Based Tasking
 
@@ -453,16 +440,8 @@ Supply the `pdf-page-extraction.v1` contract as `page_budget_extraction_config` 
 
 Workers compare the installed parser and effective runtime settings with this contract. Verify the served model artifacts independently.
 
-```bash
-python tutorials/interleaved/nemotron_parse_pdf/main.py \
-    --manifest counted-versioned.jsonl --pdf-dir /path/to/pdfs \
-    --output-dir /path/to/fresh-output \
-    --inference-server-endpoint http://localhost:8000/v1 \
-    --model-path nvidia/Nemotron-3.5-Parse \
-    --inference-server-model-name nemotron-parse \
-    --parse-mode single --executor ray-data \
-    --pages-per-task 64 --page-budget-extraction-config extraction.json
-```
+Use the [endpoint command](#usage) with a counted, versioned manifest and a fresh output directory. Add
+`--parse-mode single --executor ray-data --pages-per-task 64 --page-budget-extraction-config extraction.json`.
 
 For a configured `NemotronParsePDFReader`, call `build_pdf_pipeline(reader, output_dir)` from `nemo_curator.stages.interleaved.pdf.nemotron_parse.pipeline` to select the writer and attach final validation. Run with `PDFPageExecutor` from `nemo_curator.stages.interleaved.pdf.nemotron_parse.executor`. The validator checks the writer's `FileGroupTask` inventory against every manifest document, including those with no surviving ranges. Missing or duplicate ranges fail validation. Coverage includes failed pages and successful pages with no elements after `min_crop_px` filtering. Use page outcomes and retrieval metrics to assess quality.
 
@@ -478,13 +457,12 @@ Default regrouping waits for every range and has no resume checkpoint. Budget me
 
 Add `--range-per-task --inference-concurrent-ranges 4` to the [page-based command](#page-based-tasking). In Python, use `range_per_task=True` and `inference_concurrent_ranges=4` on `NemotronParsePDFReader`. For custom pipelines, enable `stream_page_tasks=True` on `PDFPageBudgetValidationStage`. The older `--overlap-rendering --stream-page-tasks` flags select the same streaming path.
 
-1. The leading partitioner packs ranges on the driver in manifest order, one per input block, unless you configure worker placement.
-2. Separate Ray actor pools render ranges and submit completed ranges for HTTP inference. Concurrent range calls within an HTTP actor share its page request limit. Each request contains one page.
-3. The streaming pipeline builder selects a single actor to merge each PDF and write its Parquet file when the last range arrives. Custom pipelines can schedule the merger and writer as separate stages. Placement overrides preserve zero actor restarts and zero task retries because actor loss requires a fresh run.
-   If buffered Arrow inputs plus the next range would exceed 512 MiB, the streaming merger stops the run.
-   For many overlapping PDFs, retry with a smaller manifest shard and a fresh output directory.
-   The limit covers Arrow input buffers. Leave additional memory for merging and writing a complete PDF.
-4. The driver checks every published file. It accepts a same-node Ray worker's readback only after verifying file identity, otherwise it rereads the file.
+Ray schedules rendering and HTTP inference separately. The partitioner normally packs one range per input block
+on the driver in manifest order. Concurrent range calls share an actor's page request limit, and Ray can prefetch work
+to scale variable pools. The PDF merger writes on the last range and stops if Arrow inputs would exceed 512 MiB.
+Keep headroom for writing and retry with a smaller manifest shard and fresh output directory if the limit is hit.
+Custom pipelines may split merging and writing. A merger actor loss requires a fresh run, so restarts and task retries
+stay disabled. The driver verifies file identity before accepting same-node readback or rereads the file itself.
 
 ### Select a Page Subset
 
@@ -530,7 +508,7 @@ The served reader enables `retain_failures`, which lets the renderer recover a m
 ## Benchmarking
 
 The generic benchmark uses the tutorial's model and parser defaults. Pass a local `--nemotron-parse-path` for managed Dynamo or reuse an external endpoint.
-The bundled Parse 3.5 nightly entry is disabled until its model repository and measured performance bands are available on the benchmark cluster.
+The 4xGB200-64CPU nightly profile enables Parse 3.5. Its runtime needs the configured PDF manifest, PDF directory, and local model repository.
 
 For external serving, declare the actual positive replica and GPU counts.
 The benchmark sizes the client pool from `--num-replicas × --inference-server-client-workers-per-replica` unless you set `--client-num-workers`. It records the effective worker count and uses `--inference-server-num-gpus` to normalize remote throughput.

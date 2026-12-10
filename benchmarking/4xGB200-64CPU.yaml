@@ -235,6 +235,7 @@ entries:
     timeout_s: 3600
 
   - name: nemotron_parse_35_pdf_inference_server_dynamo
+    enabled: true
     timeout_s: 2400
 
   - name: alm_pipeline_xenna

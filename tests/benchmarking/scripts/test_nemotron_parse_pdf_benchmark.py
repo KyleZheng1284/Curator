@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-import yaml
 
+from benchmarking.nemo_curator_benchmarking.config import build_benchmark_config_plan, merge_config_files
 from tests.utils.nemotron_parse_pdf_helpers import REPO_ROOT, completed_pdf, load_benchmark, pdf_args
 
 
@@ -187,20 +187,18 @@ def test_remote_replicas_and_gpu_denominator_are_independent_of_client_hardware(
     probe.assert_not_called()
 
 
-def test_registered_parse35_benchmark_and_gb200_override_agree(benchmark: tuple):
+def test_parse35_nightly_is_scheduled_on_4xgb200(benchmark: tuple):
     module, *_ = benchmark
-    config = yaml.safe_load((REPO_ROOT / "benchmarking/benchmarks.yaml").read_text())
-    profile = yaml.safe_load((REPO_ROOT / "benchmarking/4xGB200-64CPU.yaml").read_text())
-    (entry,) = [e for e in config["entries"] if e.get("script") == "nemotron_parse_pdf_benchmark.py"]
-    (override,) = [e for e in profile["entries"] if "nemotron_parse" in e["name"]]
-    assert override["name"] == entry["name"]
-    assert entry["enabled"] is False
-    assert "requirements" not in entry
-    args = module.create_benchmark_argparser().parse_args(shlex.split(entry["args"]))
-    model = "{dataset:nemotron_parse_35_model,files}"
+    base, profile = (REPO_ROOT / "benchmarking" / name for name in ("benchmarks.yaml", "4xGB200-64CPU.yaml"))
+    name = "nemotron_parse_35_pdf_inference_server_dynamo"
+    assert name not in {entry.name for entry in build_benchmark_config_plan(merge_config_files([base])).entries}
+    plan = build_benchmark_config_plan(merge_config_files([base, profile]))
+    (entry,) = [entry for entry in plan.entries if entry.name == name]
+    assert (entry.ray["num_gpus"], entry.ray["num_cpus"], entry.timeout_s) == (4, 64, 2400)
+    args = module.create_benchmark_argparser().parse_args(shlex.split(entry.config["args"]))
     assert (args.parse_mode, args.inference_server_type) == ("single", "dynamo")
-    assert (args.model_path, args.nemotron_parse_path) == (model, model)
-    assert any(dataset["name"] == "nemotron_parse_35_model" for dataset in config["datasets"])
+    assert args.model_path == args.nemotron_parse_path == "{dataset:nemotron_parse_35_model,files}"
+    assert any(dataset["name"] == "nemotron_parse_35_model" for dataset in plan.config["datasets"])
 
 
 @pytest.mark.parametrize("flags", [("--legacy-parse",), ("--inference-server-type", "ray-serve")])

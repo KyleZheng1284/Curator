@@ -136,11 +136,8 @@ def partition_legacy(tmp_path: Path) -> Callable[..., list[FileGroupTask]]:
 
 
 class TestPDFPartitioningStage:
-    def test_worker_defaults(self, tmp_path: Path):
-        manifest = tmp_path / "manifest.jsonl"
-        manifest.write_text(json.dumps({"file_name": "a.pdf"}) + "\n")
-        stage = PDFPartitioningStage(manifest_path=str(manifest))
-
+    def test_worker_defaults(self):
+        stage = PDFPartitioningStage(manifest_path="input.jsonl")
         assert stage.ray_stage_spec()[RayStageSpecKeys.IS_FANOUT_STAGE] is True
         assert stage.num_workers() == 1
         assert stage.xenna_stage_spec() == {}
@@ -152,50 +149,27 @@ class TestPDFPartitioningStage:
         assert len(tasks) == 1
         assert len(tasks[0].data) == 2
 
-    def test_cc_main_manifest_format(self, partition_legacy: Callable):
-        tasks = partition_legacy({"cc_pdf_file_names": ["001.pdf", "002.pdf"], "url": "http://x"}, pdfs_per_task=5)
-        assert len(tasks) == 1
-        entries = [json.loads(e) for e in tasks[0].data]
-        assert len(entries) == 2
-        assert entries[0]["file_name"] == "001.pdf"
+    @pytest.mark.parametrize("duplicates", [False, True])
+    def test_cc_main_manifest_expands_unique_pdfs(self, partition_legacy: Callable, duplicates: bool):
+        names = ["001.pdf", "002.pdf"]
+        input_names = [names[0], *names] if duplicates else names
+        (task,) = partition_legacy({"cc_pdf_file_names": input_names, "url": "http://x"}, pdfs_per_task=5)
+        assert [json.loads(entry)["file_name"] for entry in task.data] == names
 
-    def test_max_pdfs_limit(self, partition_legacy: Callable):
-        tasks = partition_legacy(*({"file_name": f"{i}.pdf"} for i in range(20)), pdfs_per_task=5, max_pdfs=7)
-        assert sum(len(t.data) for t in tasks) == 7
-
-    def test_multiple_tasks(self, partition_legacy: Callable):
-        tasks = partition_legacy(*({"file_name": f"{i}.pdf"} for i in range(5)), pdfs_per_task=2)
-        assert len(tasks) == 3
-        assert len(tasks[0].data) == 2
-        assert len(tasks[2].data) == 1
+    @pytest.mark.parametrize(("count", "batch_size", "limit", "sizes"), [(5, 2, None, [2, 2, 1]), (20, 5, 7, [5, 2])])
+    def test_legacy_task_sizes(
+        self, partition_legacy: Callable, count: int, batch_size: int, limit: int | None, sizes: list[int]
+    ):
+        records = ({"file_name": f"{index}.pdf"} for index in range(count))
+        tasks = partition_legacy(*records, pdfs_per_task=batch_size, max_pdfs=limit)
+        assert [len(task.data) for task in tasks] == sizes
 
     def test_extra_fields_preserved_in_single_file_entry(self, partition_legacy: Callable):
-        """Extra fields like jsonl_file and byte_offset must be forwarded downstream."""
-        tasks = partition_legacy(
-            {"file_name": "a.pdf", "url": "http://a", "jsonl_file": "x.jsonl", "byte_offset": 42}, pdfs_per_task=5
-        )
-        assert len(tasks) == 1
-        entry = json.loads(tasks[0].data[0])
-        assert entry["jsonl_file"] == "x.jsonl"
-        assert entry["byte_offset"] == 42
+        record = {"file_name": "a.pdf", "url": "http://a", "jsonl_file": "x.jsonl", "byte_offset": 42}
+        (task,) = partition_legacy(record, pdfs_per_task=5)
+        assert [json.loads(entry) for entry in task.data] == [record]
 
-    def test_unrecognized_line_is_skipped(self, partition_legacy: Callable):
-        """Lines without file_name or cc_pdf_file_names should be skipped with a warning."""
-        tasks = partition_legacy({"unknown_key": "value"}, {"file_name": "b.pdf"}, pdfs_per_task=5)
-        assert sum(len(t.data) for t in tasks) == 1
-        assert json.loads(tasks[0].data[0])["file_name"] == "b.pdf"
-
-    def test_duplicate_filenames_deduplicated(self, partition_legacy: Callable):
-        """dict.fromkeys deduplication should collapse repeated filenames."""
-        tasks = partition_legacy(
-            {"cc_pdf_file_names": ["a.pdf", "a.pdf", "b.pdf"], "url": "http://x"}, pdfs_per_task=5
-        )
-        entries = [json.loads(e) for e in tasks[0].data]
-        assert len(entries) == 2
-        assert entries[0]["file_name"] == "a.pdf"
-        assert entries[1]["file_name"] == "b.pdf"
-
-    def test_blank_lines_ignored(self, partition_legacy: Callable):
-        """Blank lines in the manifest should be silently skipped."""
-        tasks = partition_legacy("", {"file_name": "a.pdf"}, "", pdfs_per_task=5)
-        assert sum(len(t.data) for t in tasks) == 1
+    @pytest.mark.parametrize("noise", ["", {"unknown_key": "value"}], ids=["blank", "unrecognized"])
+    def test_skips_non_pdf_lines(self, partition_legacy: Callable, noise: str | dict):
+        (task,) = partition_legacy(noise, {"file_name": "b.pdf"}, noise, pdfs_per_task=5)
+        assert [json.loads(entry)["file_name"] for entry in task.data] == ["b.pdf"]
