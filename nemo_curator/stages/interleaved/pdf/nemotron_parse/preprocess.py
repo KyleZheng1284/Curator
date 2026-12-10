@@ -167,16 +167,9 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     def outputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
 
-    def _get_pdf_bytes(self, file_name: str, entry: dict | None = None) -> bytes | None:
+    def _get_pdf_bytes(self, file_name: str) -> bytes | None:
         if self.zip_base_dir is not None:
             return extract_pdf_from_zip(file_name, self.zip_base_dir)
-        if self.jsonl_base_dir is not None and entry is not None:
-            jsonl_file = os.path.join(self.jsonl_base_dir, entry["jsonl_file"])
-            return extract_pdf_from_jsonl(
-                jsonl_file,
-                line_idx=entry.get("line_idx"),
-                byte_offset=entry.get("byte_offset"),
-            )
         if self.pdf_dir is not None:
             path = os.path.join(self.pdf_dir, file_name)
             try:
@@ -187,7 +180,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         msg = "One of zip_base_dir, pdf_dir, or jsonl_base_dir must be set"
         raise ValueError(msg)
 
-    def _batch_fetch_jsonl(self, entries: list[dict]) -> dict[str, bytes | None]:
+    def _batch_fetch_jsonl(self, entries: list[dict]) -> dict[int, bytes | None]:
         """Fetch PDF bytes for all JSONL-mode entries using one file open per JSONL.
 
         Groups entries by jsonl_file, then calls extract_pdfs_from_jsonl_batch so
@@ -476,10 +469,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             sample_id = file_name.rsplit(".", 1)[0]
 
             started = time.perf_counter() if metrics is not None else None
-            if jsonl_bytes is not None:
-                pdf_bytes = jsonl_bytes.get(idx)
-            else:
-                pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
+            pdf_bytes = jsonl_bytes.get(idx) if jsonl_bytes is not None else self._get_pdf_bytes(file_name)
             if metrics is not None:
                 metrics["pdf_read_s"] += time.perf_counter() - started
                 metrics["pdf_source_bytes"] += len(pdf_bytes) if pdf_bytes is not None else 0

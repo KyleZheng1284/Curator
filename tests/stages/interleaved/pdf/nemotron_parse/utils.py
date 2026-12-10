@@ -6,7 +6,7 @@
 import base64
 import io
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from functools import partial
@@ -121,6 +121,16 @@ def blank_pdf(page_sizes: list[tuple[int, int]]) -> bytes:
             pdf.new_page(width, height).close()
         pdf.save(stream)
         return stream.getvalue()
+
+
+def write_colour_pdf(path: Path, colours: Iterable[str | tuple[int, ...]], size: tuple[int, int]) -> None:
+    first, *rest = (Image.new("RGB", size, colour) for colour in colours)
+    first.save(path, format="PDF", save_all=True, append_images=rest)
+
+
+def write_pdf_jsonl(path: Path, *pdfs: bytes) -> Path:
+    path.write_text("".join(json.dumps({"content": base64.b64encode(pdf).decode()}) + "\n" for pdf in pdfs))
+    return path
 
 
 def warn_writer(path: Path, **kwargs) -> InterleavedParquetWriterStage:

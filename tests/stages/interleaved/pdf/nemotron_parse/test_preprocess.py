@@ -14,7 +14,6 @@
 
 """Retain rendering failures only for the opted-in served pipeline."""
 
-import base64
 import io
 import json
 import multiprocessing
@@ -43,7 +42,13 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse._image_transport import 
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.page_budget import ExtractionConfigMismatchError
 from nemo_curator.tasks import FileGroupTask
-from tests.stages.interleaved.pdf.nemotron_parse.utils import blank_pdf, manifest_task, page_reader, partition
+from tests.stages.interleaved.pdf.nemotron_parse.utils import (
+    blank_pdf,
+    manifest_task,
+    page_reader,
+    partition,
+    write_pdf_jsonl,
+)
 
 
 @pytest.fixture(scope="module")
@@ -220,7 +225,8 @@ def test_render_timeout_obeys_recovery_limits(
 def test_result_of_a_child_that_exits_between_parent_checks_is_kept(
     monkeypatch: pytest.MonkeyPatch, three_page_pdf: bytes, resumes_after: str, past_deadline: bool
 ):
-    stage = preprocess.PDFPreprocessStage(retain_failures=True, dpi=72, raster_max_size=(64, 64))
+    # This test waits for child exit before reading. The result must fit in the queue pipe.
+    stage = preprocess.PDFPreprocessStage(retain_failures=True, dpi=72, raster_max_size=(16, 16))
     expected, _, _ = stage._render_once(three_page_pdf, [0])
     fork = multiprocessing.get_context("fork")
     release = fork.Event()
@@ -470,43 +476,19 @@ class TestPDFPreprocessStage:
         assert result is not None
         assert len(result.to_pandas()) >= 1
 
-    def test_jsonl_mode_with_byte_offset(self, tmp_path: Path):
-        """PDFs decoded from base64 JSONL (GitHub-style) using byte_offset fast path."""
-        pdf_bytes = blank_pdf([(100, 100)])
-        content = base64.b64encode(pdf_bytes).decode()
-        line = json.dumps({"content": content}) + "\n"
-
-        jsonl_dir = tmp_path / "jsonl"
-        jsonl_dir.mkdir()
-        (jsonl_dir / "data.jsonl").write_bytes(line.encode())
-
+    @pytest.mark.parametrize("locator", ["byte_offset", "line_idx"])
+    def test_jsonl_mode(self, tmp_path: Path, locator: str):
+        """Decode a GitHub-style PDF by byte offset or by the fallback line index."""
+        pdf = blank_pdf([(100, 100)])
+        documents = (pdf,) if locator == "byte_offset" else (b"other", pdf)
+        source = write_pdf_jsonl(tmp_path / "data.jsonl", *documents)
         task = manifest_task(
-            {"file_name": "test.pdf", "url": "http://test", "jsonl_file": "data.jsonl", "byte_offset": 0}
+            {"file_name": "test.pdf", "url": "http://test", "jsonl_file": source.name, locator: len(documents) - 1}
         )
-        stage = preprocess.PDFPreprocessStage(jsonl_base_dir=str(jsonl_dir))
+        stage = preprocess.PDFPreprocessStage(jsonl_base_dir=str(tmp_path))
         result = stage.process(task)
         assert result is not None
         assert len(result.to_pandas()) >= 1
-
-    def test_jsonl_mode_with_line_idx(self, tmp_path: Path):
-        """PDFs decoded from base64 JSONL using legacy line_idx fallback path."""
-        pdf_bytes = blank_pdf([(100, 100)])
-        content = base64.b64encode(pdf_bytes).decode()
-        # Two lines; target is line 1
-        line0 = json.dumps({"content": base64.b64encode(b"other").decode()}) + "\n"
-        line1 = json.dumps({"content": content}) + "\n"
-
-        jsonl_dir = tmp_path / "jsonl"
-        jsonl_dir.mkdir()
-        (jsonl_dir / "data.jsonl").write_bytes((line0 + line1).encode())
-
-        # No byte_offset → falls back to line_idx scan
-        task = manifest_task(
-            {"file_name": "test.pdf", "url": "http://test", "jsonl_file": "data.jsonl", "line_idx": 1}
-        )
-        stage = preprocess.PDFPreprocessStage(jsonl_base_dir=str(jsonl_dir))
-        result = stage.process(task)
-        assert result is not None
 
     def test_no_mode_raises_value_error(self):
         """When no source mode is configured, process() should raise ValueError."""
