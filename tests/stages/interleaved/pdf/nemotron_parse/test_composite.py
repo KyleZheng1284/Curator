@@ -18,6 +18,7 @@ import json
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -40,7 +41,6 @@ from tests.stages.interleaved.pdf.nemotron_parse.utils import (
     page_validator,
     reader_with_manifest,
     serve_colours,
-    served_extraction_config,
     served_reader,
     write_colour_pdf,
     write_manifest,
@@ -227,6 +227,7 @@ def test_real_ray_range_modes_publish_the_same_pages_as_grouped_mode(
     tmp_path: Path,
     parse_package: ModuleType,
     http_endpoint: SimpleNamespace,
+    served_page_reader: Callable,
 ) -> None:
     pytest.importorskip("pypdfium2")
     pages = {"short.pdf": 3, "long.pdf": 9, "absent.pdf": 2, "refused.pdf": 4}
@@ -254,7 +255,6 @@ def test_real_ray_range_modes_publish_the_same_pages_as_grouped_mode(
             colours = (tuple(32 * value for value in cells[name, page]) for page in range(count))
             write_colour_pdf(tmp_path / name, colours, (200, 260))
     manifest = write_manifest(tmp_path, [{"file_name": name, "num_pages": count} for name, count in pages.items()])
-    config = served_extraction_config(parse_package)
     published, requests = {}, {}
     streaming = {"range_per_task": True, "inference_concurrent_ranges": 4}
     for arm, options in {
@@ -269,14 +269,10 @@ def test_real_ray_range_modes_publish_the_same_pages_as_grouped_mode(
         },
     }.items():
         start = len(http_endpoint.requests)
-        reader = page_reader(
+        reader = served_page_reader(
             manifest_path=str(manifest),
             pdf_dir=str(tmp_path),
             pages_per_task=4,
-            page_budget_extraction_config=config,
-            inference_server_endpoint=http_endpoint.endpoint,
-            inference_server_model_name="served",
-            inference_server_client_num_workers=1,
             **options,
         )
         # Ray workers import the parser package from the driver's path.
@@ -292,7 +288,9 @@ def test_real_ray_range_modes_publish_the_same_pages_as_grouped_mode(
                     page_output_writer(tmp_path / arm),
                     page_validator(
                         manifest,
-                        expected_output_version=output_version({"pdf_extraction_config": config}),
+                        expected_output_version=output_version(
+                            {"pdf_extraction_config": reader.page_budget_extraction_config}
+                        ),
                         stream_page_tasks=reader.stream_documents,
                     ),
                 ],

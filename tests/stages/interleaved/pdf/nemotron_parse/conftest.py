@@ -11,6 +11,7 @@ import shutil
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -51,6 +52,19 @@ def parse_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[M
     yield importlib.import_module("nemotron_parse.inference")
     if stand_in:
         del sys.modules["nemotron_parse.inference"], sys.modules["nemotron_parse"]
+
+
+@pytest.fixture
+def served_page_reader(http_endpoint: SimpleNamespace, parse_package: ModuleType) -> Callable:
+    from tests.stages.interleaved.pdf.nemotron_parse.utils import page_reader, served_extraction_config
+
+    return partial(
+        page_reader,
+        page_budget_extraction_config=served_extraction_config(parse_package),
+        inference_server_endpoint=http_endpoint.endpoint,
+        inference_server_model_name="served",
+        inference_server_client_num_workers=1,
+    )
 
 
 @pytest.fixture

@@ -128,11 +128,6 @@ def write_colour_pdf(path: Path, colours: Iterable[str | tuple[int, ...]], size:
     first.save(path, format="PDF", save_all=True, append_images=rest)
 
 
-def write_pdf_jsonl(path: Path, *pdfs: bytes) -> Path:
-    path.write_text("".join(json.dumps({"content": base64.b64encode(pdf).decode()}) + "\n" for pdf in pdfs))
-    return path
-
-
 def warn_writer(path: Path, **kwargs) -> InterleavedParquetWriterStage:
     return InterleavedParquetWriterStage(
         path=str(path), materialize_on_write=False, on_materialize_error="warn", **kwargs

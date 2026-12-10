@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pyarrow.parquet as pq
@@ -43,7 +43,6 @@ from tests.stages.interleaved.pdf.nemotron_parse.utils import (
     pdf,
     projected_ranges,
     serve_colours,
-    served_extraction_config,
     write_colour_pdf,
     write_manifest,
 )
@@ -196,32 +195,25 @@ def test_streaming_merge_forwards_placement_but_prevents_retries(tmp_path: Path,
         options["ray_remote_args_fn"]()
 
 
-def test_prefixed_pdf_source_is_left_in_the_distributed_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    source = _page_reader(tmp_path / "manifest.jsonl").decompose_and_apply_with()[0]
-    stages = [PassThroughStage(), source, PassThroughStage()]
-    distributed = Mock(return_value=[])
-    monkeypatch.setattr(PDFPageExecutor, "_execute_distributed", distributed)
-    PDFPageExecutor()._execute_stages(stages, [EmptyTask()])
-    assert distributed.call_args.args == (stages, [EmptyTask()])
-
-
 @pytest.mark.parametrize(
     "options",
     [
+        pytest.param(None, id="prefixed"),
         {"runtime_env": {"env_vars": {"PDF_WORKER": "custom"}}},
         {"resources": Resources(cpus=2.0), "num_workers": 2},
         {"ray_stage_spec": {"ray_num_cpus": 0.5}},
     ],
 )
-def test_pdf_source_with_worker_settings_runs_in_the_distributed_plan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict
+def test_pdf_source_stays_distributed_with_prefix_or_worker_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict | None
 ):
     reader = _page_reader(tmp_path / "manifest.jsonl")
-    reader.with_({"pdf_partitioning": options})
+    if options is not None:
+        reader.with_({"pdf_partitioning": options})
     source = reader.decompose_and_apply_with()[0]
+    stages = [PassThroughStage(), source, PassThroughStage()] if options is None else [source, PassThroughStage()]
     distributed = Mock(return_value=[])
     monkeypatch.setattr(PDFPageExecutor, "_execute_distributed", distributed)
-    stages = [source, PassThroughStage()]
     PDFPageExecutor()._execute_stages(stages, [EmptyTask()])
     assert distributed.call_args.args == (stages, [EmptyTask()])
 
@@ -508,7 +500,7 @@ PAGE_COLOURS = {"split.pdf": ("red", "blue", "green"), "short.pdf": ("yellow",)}
 
 
 @pytest.fixture
-def served_documents(tmp_path: Path, http_endpoint: SimpleNamespace, parse_package: ModuleType) -> Callable:
+def served_documents(tmp_path: Path, served_page_reader: Callable) -> Callable:
     """Build the served pipeline over a three-page PDF split across two ranges and a one-page PDF."""
     pytest.importorskip("pypdfium2")
     source = tmp_path / "pdfs"
@@ -518,15 +510,11 @@ def served_documents(tmp_path: Path, http_endpoint: SimpleNamespace, parse_packa
     manifest = write_manifest(tmp_path, [pdf(name, len(colours)) for name, colours in PAGE_COLOURS.items()])
 
     def pipeline(output: str, **mode: object) -> Pipeline:
-        reader = NemotronParsePDFReader(
+        reader = served_page_reader(
             manifest_path=str(manifest),
             pdf_dir=str(source),
             pages_per_task=2,
-            page_budget_extraction_config=served_extraction_config(parse_package),
             inference_batch_size=2,
-            inference_server_endpoint=http_endpoint.endpoint,
-            inference_server_model_name="served",
-            inference_server_client_num_workers=1,
             inference_server_reuse_encoded_images=True,
             **mode,
         )

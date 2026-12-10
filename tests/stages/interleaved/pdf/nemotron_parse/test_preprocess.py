@@ -14,6 +14,7 @@
 
 """Retain rendering failures only for the opted-in served pipeline."""
 
+import base64
 import io
 import json
 import multiprocessing
@@ -47,7 +48,6 @@ from tests.stages.interleaved.pdf.nemotron_parse.utils import (
     manifest_task,
     page_reader,
     partition,
-    write_pdf_jsonl,
 )
 
 
@@ -481,7 +481,10 @@ class TestPDFPreprocessStage:
         """Decode a GitHub-style PDF by byte offset or by the fallback line index."""
         pdf = blank_pdf([(100, 100)])
         documents = (pdf,) if locator == "byte_offset" else (b"other", pdf)
-        source = write_pdf_jsonl(tmp_path / "data.jsonl", *documents)
+        source = tmp_path / "data.jsonl"
+        source.write_text(
+            "".join(json.dumps({"content": base64.b64encode(data).decode()}) + "\n" for data in documents)
+        )
         task = manifest_task(
             {"file_name": "test.pdf", "url": "http://test", "jsonl_file": source.name, locator: len(documents) - 1}
         )
