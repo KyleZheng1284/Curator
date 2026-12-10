@@ -27,7 +27,7 @@ def benchmark(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple:
             num_replicas=1,
         )
     )
-    pipeline = Mock(**{"run.return_value": []})
+    pipeline = Mock(stages=[], **{"run.return_value": []})
     build = Mock(return_value=pipeline)
     server = Mock(endpoint="http://managed/v1", models=[Mock(engine_kwargs={})])
     factory = Mock(return_value=server)
@@ -159,6 +159,13 @@ def test_remote_replicas_and_gpu_denominator_are_independent_of_client_hardware(
     args.overlap_rendering = overlap_rendering
     args.stream_page_tasks = overlap_rendering
     probe.return_value = client_gpus
+    pipeline.stages = [
+        module.NemotronParseHTTPClientStage(
+            endpoint=args.inference_server_endpoint,
+            model_name="test-model",
+            concurrent_ranges=4 if overlap_rendering else 1,
+        )
+    ]
     pipeline.run.return_value = [
         completed_pdf("output.parquet", process_time=16, num_valid_pages=10, total_output_tokens=20)
     ]
@@ -168,9 +175,14 @@ def test_remote_replicas_and_gpu_denominator_are_independent_of_client_hardware(
     assert result["params"]["stream_page_tasks"] is overlap_rendering
     assert result["params"]["num_inference_gpus"] == 1
     assert build.call_args.kwargs["inference_server_client_num_workers"] == 8
-    inference_rate = "inference_stage_pages_per_sec_per_gpu"
-    assert result["metrics"][inference_rate] == 5.0
-    assert result["metrics"]["throughput_pages_per_sec_per_gpu"] == result["metrics"]["throughput_pages_per_sec"]
+    metrics = result["metrics"]
+    if overlap_rendering:
+        assert not any(key.startswith("inference_stage_") for key in metrics)
+    else:
+        assert metrics["inference_stage_pages_per_sec_per_gpu"] == 5.0
+    assert metrics["num_pages_processed"] == 10
+    assert metrics["num_output_tokens"] == 20
+    assert metrics["throughput_pages_per_sec_per_gpu"] == metrics["throughput_pages_per_sec"]
     factory.assert_not_called()
     probe.assert_not_called()
 

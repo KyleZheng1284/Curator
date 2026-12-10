@@ -342,7 +342,7 @@ hf download nvidia/Nemotron-3.5-Parse --revision 62cb1e4ba153d113ff64aaf2be6e068
 uv pip install --no-deps ./nemotron-parse
 ```
 
-Use the revision that your server runs. The `text_cpu` extra supplies `beautifulsoup4`, which the parser uses for table conversion. The package is imported only when `parse_mode` is set.
+Use the revision that your server runs. The `text_cpu` extra supplies `beautifulsoup4`, which the parser uses for table conversion.
 
 [Connect to the endpoint](#usage) after starting the server. Each worker checks `/v1/models` for the requested model.
 For two GPUs behind Curator's single endpoint, start the server with `--data-parallel-size 2`. Whole-PDF runs also support `--executor xenna`.
@@ -518,7 +518,7 @@ Requests use the HTTP stage's [two-layer retry policy](#retry-behavior), but a p
 
 The preprocess stage uses a `multiprocessing` fork-based timeout (`_RENDER_TIMEOUT_S = 60` by default). Xenna can run stage workers on non-main threads where `signal.SIGALRM` is unavailable. The child inherits PDF bytes through copy-on-write; timeout cleanup kills and reaps that child and closes its queues.
 
-With `parse_mode` unset, rendering uses a single attempt. Served Parse 3.5 can recover a missing, timed-out, or malformed render result by splitting the known page window into smaller windows. Recovery shares an additional 120-second budget, each recovery attempt has at most 60 seconds, and the whole operation uses at most seven child attempts including the initial attempt. Pages that remain unresolved retain their physical page slots and become error rows. If the document cannot be opened and its page count is unknown, the document-level error remains visible instead.
+The served reader enables `retain_failures`, which lets the renderer recover a missing, timed-out, or malformed result by splitting the known page window. Recovery shares a 120-second budget, with at most 60 seconds per recovery attempt and seven child attempts total, including the initial attempt. Unresolved pages retain their physical page slots and become error rows. A document that cannot be opened and has no known page count retains a document-level error.
 
 ### Fitted rendering
 
@@ -547,7 +547,11 @@ python benchmarking/scripts/nemotron_parse_pdf_benchmark.py \
 
 The four-worker default gives eight HTTP clients here, with one GPU in the denominator. Both topology flags and the required `--benchmark-results-path` are benchmark-only.
 
-A standalone benchmark script ships at `benchmarking/scripts/nemotron_parse_pdf_benchmark.py`. It uses `TaskPerfUtils` to report stage-normalized per-GPU pages, input tokens, and output tokens per second for served extraction. The benchmark harness still records full-script `exec_time_s`, including inference-server startup; `time_taken_s` covers `pipeline.run()`, and `inference_server_startup_s` reports server startup separately. Use a representative manifest and the public tutorial arguments to compare configurations before scaling to your full corpus; the repository's nightly benchmark orchestration is not required.
+The standalone script reports full-pipeline throughput, including rates per GPU. It estimates
+inference-stage rates only when each HTTP worker runs one range call at a time because concurrent
+calls contribute overlapping durations. The benchmark harness records full-script `exec_time_s`.
+The script records `pipeline.run()` as `time_taken_s` and serving startup as `inference_server_startup_s`.
+Use a representative manifest and the tutorial arguments to compare configurations before scaling up.
 
 Check per-replica worker logs when comparing warm throughput. Dynamo readiness checks the served model name in `/v1/models`.
 
