@@ -19,8 +19,10 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pyarrow as pa
@@ -29,14 +31,43 @@ from loguru import logger
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     DEFAULT_RASTER_MAX_SIZE,
+    _render_page,
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
     render_pdf_pages,
 )
+from nemo_curator.stages.interleaved.utils.schema import resolve_schema
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import FileGroupTask, InterleavedBatch
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterator
+    from multiprocessing.connection import Connection
+
+    import pypdfium2 as pdfium
+
+_VERIFIED_BLANK = '{"verified_blank":true}'
+_MAX_RENDER_ATTEMPTS = 3
+
+
+def _receive(reader: Connection, timeout: float) -> bytes | None:
+    """Distinguish an interrupted child (None) from an ordinary failed page (empty bytes)."""
+    try:
+        return reader.recv_bytes() if timeout > 0 and reader.poll(timeout) else None
+    except (EOFError, OSError):
+        return None
+
+
+def _empty_text_layer(doc: pdfium.PdfDocument, position: int) -> bool:
+    """A white raster alone cannot rule out invisible text."""
+    try:
+        with closing(doc[position]) as page, closing(page.get_textpage()) as layer:
+            return layer.count_chars() == 0
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not verify blank PDF page {}: {}", position, exc)
+        return False
 
 
 @dataclass
@@ -75,6 +106,11 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         Maximum number of pages to render per PDF.
     raster_max_size
         Maximum rendered width and height in pixels, preserving aspect ratio.
+    track_pages
+        Preserve physical page positions and report failures in ``materialize_error``.
+        An optional positive ``num_pages`` in the manifest supplies the count for unreadable PDFs.
+    verify_blank_pages
+        When tracking, mark white pages with an empty PDF text layer instead of emitting a PNG.
     """
 
     zip_base_dir: str | None = None
@@ -83,6 +119,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     dpi: int = 300
     max_pages: int = 50
     raster_max_size: tuple[int, int] = field(default=DEFAULT_RASTER_MAX_SIZE, kw_only=True)
+    track_pages: bool = field(default=False, kw_only=True)
+    verify_blank_pages: bool = field(default=False, kw_only=True)
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
 
@@ -202,6 +240,114 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             logger.debug(f"Forcibly cleaned up render process for {file_name} (result was obtained)")
         return pages
 
+    @contextmanager
+    def _render_stream(self, pdf_bytes: bytes, start: int) -> Generator[Connection, None, None]:
+        """Send the physical count before any risky render, then one result per position."""
+        ctx = multiprocessing.get_context("fork")
+        reader, writer = ctx.Pipe(duplex=False)
+
+        def _worker() -> None:
+            import pypdfium2 as pdfium
+
+            try:
+                with closing(pdfium.PdfDocument(pdf_bytes)) as doc:
+                    count = len(doc)
+                    writer.send_bytes(str(count).encode())
+                    for position in range(start, min(count, self.max_pages)):
+                        image = _render_page(doc, position, self.dpi / 72.0, self.raster_max_size)
+                        if image is None:
+                            writer.send_bytes(b"")
+                        elif (
+                            self.verify_blank_pages
+                            and image.getextrema() == ((255, 255),) * 3
+                            and _empty_text_layer(doc, position)
+                        ):
+                            writer.send_bytes(_VERIFIED_BLANK.encode())
+                        else:
+                            writer.send_bytes(image_to_bytes(image))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("PDF rendering interrupted: {}", exc)
+
+        proc = ctx.Process(target=_worker)
+        with reader, writer:
+            proc.start()
+            writer.close()
+            try:
+                yield reader
+            finally:
+                proc.join(timeout=0.1)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=2)
+                    if proc.is_alive():
+                        msg = "PDF renderer did not exit after termination"
+                        raise RuntimeError(msg)
+
+    def _render_tracked(self, pdf_bytes: bytes | None, file_name: str, num_pages: int | None) -> list[bytes | None]:
+        """Keep completed PNGs and resume after a stalled or crashed page within one PDF deadline."""
+        pages: list[bytes | None] = []
+        # PNG encoding is inside the child. Bound stalls separately so a long PDF
+        # that keeps delivering pages can use the remaining recovery budget.
+        deadline = time.monotonic() + _MAX_RENDER_ATTEMPTS * self._RENDER_TIMEOUT_S
+
+        def remaining() -> float:
+            return min(self._RENDER_TIMEOUT_S, deadline - time.monotonic())
+
+        for _ in range(_MAX_RENDER_ATTEMPTS):
+            if not pdf_bytes or remaining() <= 0:
+                break
+            with self._render_stream(pdf_bytes, len(pages)) as reader:
+                count = _receive(reader, remaining())
+                if not count:
+                    break
+                actual = int(count)
+                if num_pages is not None and actual != num_pages:
+                    msg = f"Stale num_pages for {file_name}: manifest={num_pages}, actual={actual}"
+                    raise ValueError(msg)
+                num_pages = actual
+                limit = min(actual, self.max_pages)
+                for position in range(len(pages), limit):
+                    payload = _receive(reader, remaining())
+                    pages.append(payload or None)
+                    if payload is None:
+                        logger.warning("PDF renderer stopped on {} page {}", file_name, position)
+                        break
+                if len(pages) >= limit:
+                    break
+
+        if not num_pages:
+            msg = f"Cannot determine page count for {file_name}; provide num_pages in the manifest"
+            raise ValueError(msg)
+        pages.extend([None] * (min(num_pages, self.max_pages) - len(pages)))
+        return pages
+
+    def _page_contents(self, pdf_bytes: bytes | None, entry: dict) -> Iterator[dict[str, bytes | str | None]]:
+        file_name = entry["file_name"]
+        if self.track_pages:
+            num_pages = entry.get("num_pages")
+            if num_pages is not None and (type(num_pages) is not int or num_pages <= 0):
+                msg = f"num_pages for {file_name} must be a positive integer"
+                raise ValueError(msg)
+            for payload in self._render_tracked(pdf_bytes, file_name, num_pages):
+                blank = payload == _VERIFIED_BLANK.encode()
+                yield {
+                    "binary_content": None if blank else payload,
+                    "source_ref": _VERIFIED_BLANK if blank else None,
+                    "materialize_error": "PDF page rendering failed" if payload is None else None,
+                }
+            return
+
+        if pdf_bytes is None:
+            logger.warning(f"Could not read PDF: {file_name}")
+            return
+        page_images = self._render_with_timeout(pdf_bytes, file_name)
+        if not page_images:
+            logger.warning(f"No pages rendered from {file_name}; skipping")
+            return
+        logger.debug(f"Rendered {file_name}: {len(page_images)} pages")
+        for image in page_images:
+            yield {"binary_content": image_to_bytes(image), "source_ref": None}
+
     def process(self, task: FileGroupTask) -> InterleavedBatch | None:
         rows: list[dict[str, Any]] = []
 
@@ -221,17 +367,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 pdf_bytes = jsonl_bytes.get(idx)
             else:
                 pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
-            if pdf_bytes is None:
-                logger.warning(f"Could not read PDF: {file_name}")
-                continue
 
-            page_images = self._render_with_timeout(pdf_bytes, file_name)
-            if not page_images:
-                logger.warning(f"No pages rendered from {file_name}; skipping")
-                continue
-
-            logger.debug(f"Rendered {file_name}: {len(page_images)} pages")
-            for page_num, page_img in enumerate(page_images):
+            for page_num, content in enumerate(self._page_contents(pdf_bytes, entry)):
                 rows.append(
                     {
                         "sample_id": sample_id,
@@ -239,8 +376,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         "modality": "page_image",
                         "content_type": "image/png",
                         "text_content": "",
-                        "binary_content": image_to_bytes(page_img),
-                        "source_ref": None,
+                        **content,
                         "url": url,
                         "pdf_name": file_name,
                     }
@@ -249,10 +385,15 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         if not rows:
             return None
 
-        pages_df = pd.DataFrame(rows)
+        if self.track_pages:
+            # All-placeholder batches must have the same column types as successful batches.
+            schema = resolve_schema(None, {"url": pa.string(), "pdf_name": pa.string()})
+            data = pa.Table.from_pylist(rows, schema=schema)
+        else:
+            data = pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False)
         return InterleavedBatch(
             dataset_name=task.dataset_name,
-            data=pa.Table.from_pandas(pages_df, preserve_index=False),
+            data=data,
             _metadata=task._metadata,
             _stage_perf=task._stage_perf,
         )

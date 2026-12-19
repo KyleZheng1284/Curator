@@ -356,6 +356,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
     *,
     parse35: bool = False,
+    first_page: int = 0,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -370,6 +371,7 @@ def build_interleaved_rows(  # noqa: PLR0913
             (needed for v1.1).  If False, preserve raw model output order (v1.2+).
         min_crop_px: Minimum pixel dimension for image crops.
         parse35: Decode blocks in the rendered image's coordinate frame.
+        first_page: Physical index of the first supplied page in the PDF.
     """
     rows: list[dict[str, Any]] = [
         {
@@ -388,7 +390,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     ]
 
     position = 0
-    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
+    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True), start=first_page):
         if parse35:
             if not raw_output.strip():
                 continue
@@ -410,7 +412,7 @@ def build_interleaved_rows(  # noqa: PLR0913
         for elem in ordered:
             cls = elem["class"]
             text = elem["content"] if parse35 else elem.get("text")
-            if parse35 and not text and cls != "Picture":
+            if parse35 and not (text or "").strip() and cls != "Picture":
                 continue
             bbox = elem.get("bbox")
             source_ref = json.dumps({"page": page_num, "bbox": bbox})

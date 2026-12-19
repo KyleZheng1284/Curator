@@ -722,8 +722,13 @@ class TestNemotronParseHTTPClientStage:
         }
         result = decoder.process(inferred)
         assert result is not None
-        header, title, picture, table = result.to_pyarrow().to_pylist()
-        assert json.loads(header["text_content"])["num_pages"] == 3
+        header, title, picture, table, length, repetition = result.to_pyarrow().to_pylist()
+        info = json.loads(header["text_content"])
+        assert info["num_pages"] == 3
+        assert [p["status"] for p in info["page_outcomes"]] == ["populated", "failed", "failed"]
+        assert length["materialize_error"]
+        assert repetition["materialize_error"]
+        assert [length["page_number"], repetition["page_number"]] == [1, 2]
         assert title["text_content"] == "Title"
         assert Image.open(io.BytesIO(picture["binary_content"])).size == (100, 40)
         assert table["content_type"] == "text/html"

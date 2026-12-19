@@ -124,6 +124,39 @@ For Curator-managed Dynamo, replace `--inference-server-endpoint http://localhos
 with `--nemotron-parse-path /path/to/checkpoint --model-path /path/to/checkpoint`.
 Use the complete 3.5 model repository, including weights, accessible on all serving nodes.
 
+### Check page outcomes
+
+With `parse_version="3.5"`, `page_number` and `source_ref.page` preserve the
+zero-based physical page index, even if rendering stops early. The metadata
+row's `text_content` JSON includes a `page_outcomes` entry with `page_number`,
+`status`, and `reason` for each page up to `max_pages`. Extracted pages are
+`populated`; `failed` rows carry `materialize_error`. For Parse 3.5 this
+tutorial sets the Parquet writer's `on_materialize_error="warn"` to keep
+failure rows. The writer's default policy stops the job instead.
+
+Two optional `NemotronParsePDFReader` arguments in Python default to `False`:
+
+- `verify_blank_pages=True` allows `empty` only if the source page renders
+  entirely white and contains no PDF text.
+- `recover_partial_pages=True` can retain usable blocks as `partial` after
+  length or repetition stops. The page may be incomplete.
+
+To check coverage, map each manifest `file_name` to its selected page count
+and pass a list of output Parquet paths. For a single three-page PDF:
+
+```python
+from glob import glob
+
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.validation import validate_page_outputs
+
+expected_pages: dict[str, int] = {"document.pdf": 3}
+output_paths: list[str] = glob("/path/to/output/**/*.parquet", recursive=True)
+counts = validate_page_outputs(expected_pages=expected_pages, output_paths=output_paths)
+```
+
+Inspect the returned status counts. Passing validation does not mean every
+page succeeded.
+
 ## Input formats
 
 The pipeline supports three input formats selected by a mutually exclusive flag:

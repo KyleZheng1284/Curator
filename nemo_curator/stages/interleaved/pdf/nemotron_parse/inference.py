@@ -23,17 +23,21 @@ import importlib.metadata
 import io
 import time
 from dataclasses import asdict, dataclass, field
+from http import HTTPStatus
 from typing import Any, Literal
 
+import pandas as pd
 import pyarrow as pa
 import torch
 from loguru import logger
+from openai import APIConnectionError, APIStatusError
 from packaging.version import Version
 from PIL import Image
 
 from nemo_curator.models.client.llm_client import GenerationConfig
 from nemo_curator.models.client.openai_client import AsyncOpenAIClient
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import _VERIFIED_BLANK
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
@@ -43,6 +47,7 @@ PARSE35_INSTALL_HINT = "Install the Nemotron Parse 3.5 model repository on the d
 PROMPT_BASE = "</s><s><predict_bbox><predict_classes><output_markdown>"
 DEFAULT_MAX_TOKENS = 8192
 _RECOMMENDED_HTTP_CONCURRENCY = 32
+_PAGE_ERROR_STATUSES = {HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, HTTPStatus.TOO_MANY_REQUESTS}
 _AMPERE_COMPUTE_CAPABILITY_MAJOR = 8
 _BLACKWELL_COMPUTE_CAPABILITY_MAJOR = 10
 
@@ -409,12 +414,53 @@ class NemotronParseInferenceStage(ProcessingStage[InterleavedBatch, InterleavedB
         )
 
 
+def _repetition_detection(value: object, max_tokens: int) -> dict[str, int]:
+    """Validate the vLLM guard without requiring vLLM on HTTP workers."""
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class _Limits(BaseModel):
+        model_config = ConfigDict(title="repetition_detection", strict=True, extra="forbid")
+        max_pattern_size: int = Field(ge=1, lt=max_tokens)
+        min_count: int = Field(ge=2)
+        min_pattern_size: int = Field(default=0, ge=0)
+
+    limits = _Limits.model_validate(value)
+    # vLLM checks the length limit first and treats a zero minimum as one token.
+    if (
+        limits.min_pattern_size > limits.max_pattern_size
+        or (limits.min_pattern_size or 1) * limits.min_count >= max_tokens
+    ):
+        msg = "repetition_detection requires min_pattern_size <= max_pattern_size and a stop before max_tokens"
+        raise ValueError(msg)
+    return limits.model_dump(exclude_unset=True)
+
+
 @dataclass
 class _HTTPPageResult:
     text: str = ""
     prompt_tokens: int = 0
     output_tokens: int = 0
     finish_reason: str | None = None
+    materialize_error: str | None = None
+    partial_reason: str | None = None
+
+    def finalize_parse35(self, *, recover_partial_pages: bool) -> None:
+        """Classify the response after recording unmodified server usage."""
+        reason = self.finish_reason
+        if reason in (None, "stop", "eos"):
+            if not self.text.strip():
+                self.text = ""
+                self.materialize_error = self.materialize_error or "empty_response"
+            return
+        if recover_partial_pages and reason in ("length", "repetition"):
+            from nemo_curator.stages.interleaved.pdf.nemotron_parse._partial_recovery import recover
+
+            self.text = recover(self.text, reason)
+            if self.text:
+                self.partial_reason = reason
+                return
+        self.text = ""
+        self.materialize_error = reason if reason in ("length", "repetition") else "incomplete_generation"
 
 
 @dataclass
@@ -426,10 +472,11 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     served name. We validated ``inference_batch_size=32`` on 8 H100 GPUs as a
     starting point; tune the concurrency on the target hardware and corpus.
     ``proc_size`` must match the served model's image processor.
-    A page request that still fails after client retries raises the whole task,
-    matching in-process inference and preventing partial document output.
+    For Parse 1.x, a page request that still fails after retries raises the whole task.
     With ``parse_version="3.5"``, the model package supplies the single-pass
-    prompt and sampling defaults. Incomplete generations are not decoded.
+    prompt and sampling defaults. Page failures are recorded in ``materialize_error``.
+    Set ``recover_partial_pages=True`` to keep verified blocks from length or
+    repetition stops and record the stop in ``partial_reason``.
     """
 
     endpoint: str
@@ -445,6 +492,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     proc_size: tuple[int, int] = (2048, 1664)
     parse_version: ParseVersion = field(default="1.x", kw_only=True)
     sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
+    recover_partial_pages: bool = field(default=False, kw_only=True)
     name: str = "nemotron_parse_inference"
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
@@ -460,6 +508,11 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 "start with 32 concurrent requests per HTTP worker and tune on the target hardware and corpus",
                 self.inference_batch_size,
             )
+        if not isinstance(self.recover_partial_pages, bool) or (
+            self.recover_partial_pages and self.parse_version != "3.5"
+        ):
+            msg = "recover_partial_pages must be a boolean and requires served Parse 3.5 when enabled"
+            raise ValueError(msg)
         if self.parse_version == "3.5":
             self._generation_config = self._parse35_config()
             return
@@ -493,7 +546,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         self.max_tokens = settings.max_tokens
         sampling = {**asdict(settings), "skip_special_tokens": False}
         if detection is not None:
-            sampling["repetition_detection"] = detection
+            sampling["repetition_detection"] = _repetition_detection(detection, settings.max_tokens)
         return _server_generation_config(sampling)
 
     def inputs(self) -> tuple[list[str], list[str]]:
@@ -512,24 +565,41 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         content_type: str,
     ) -> _HTTPPageResult:
         image_url = f"data:{content_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
-        response = await client.query_model_response(
-            model=self.model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": self.task_prompt or ""},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                }
-            ],
-            generation_config=self._generation_config,
-        )
+        try:
+            response = await client.query_model_response(
+                model=self.model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": self.task_prompt or ""},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                generation_config=self._generation_config,
+            )
+        except (APIConnectionError, APIStatusError, ConnectionError, TimeoutError) as exc:
+            if self.parse_version != "3.5":
+                raise
+            # Do not downgrade authentication, model or generation configuration errors.
+            if (
+                isinstance(exc, APIStatusError)
+                and exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
+                and exc.status_code not in _PAGE_ERROR_STATUSES
+            ):
+                raise
+            return _HTTPPageResult(materialize_error="request_error")
 
+        if self.parse_version == "3.5" and getattr(response, "error", None):
+            return _HTTPPageResult(materialize_error="request_error")
         choice = response.choices[0] if response.choices else None
+        content = getattr(getattr(choice, "message", None), "content", "") or ""
+        if self.parse_version == "3.5" and not isinstance(content, str):
+            return _HTTPPageResult(materialize_error="invalid_response")
         usage = response.usage
         return _HTTPPageResult(
-            text=str(getattr(getattr(choice, "message", None), "content", "") or ""),
+            text=str(content),
             prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
             output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             finish_reason=getattr(choice, "finish_reason", None),
@@ -579,41 +649,49 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
     def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
         task_df = task.to_pandas()
-        valid_mask: list[bool] = []
+        parse35 = self.parse_version == "3.5"
+        pages: list[_HTTPPageResult | None] = []
         images: list[tuple[bytes, str]] = []
 
-        for _, row in task_df.iterrows():
+        for row in task_df.to_dict("records"):
+            if parse35 and (row.get("materialize_error") or row.get("source_ref") == _VERIFIED_BLANK):
+                pages.append(_HTTPPageResult(materialize_error=row.get("materialize_error")))
+                continue
             raw_bytes = row.get("binary_content")
             try:
                 image_bytes = bytes(raw_bytes) if raw_bytes is not None else b""
             except TypeError:
                 image_bytes = b""
-            is_valid = bool(image_bytes)
-            valid_mask.append(is_valid)
-            if is_valid:
-                images.append((image_bytes, str(row.get("content_type") or "image/png")))
+            if not image_bytes:
+                pages.append(_HTTPPageResult(materialize_error="missing_image"))
+                continue
+            pages.append(None)
+            images.append((image_bytes, str(row.get("content_type") or "image/png")))
 
-        if not images:
+        if not images and not parse35:
             return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images))
+        results = asyncio.run(self._query_pages(images)) if images else []
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
                 results,
                 request_time_s=request_time_s,
-                num_input_pages=len(valid_mask),
+                num_input_pages=len(pages),
                 num_valid_pages=len(images),
             )
         )
 
-        if self.parse_version == "3.5":
+        if parse35:
             for result in results:
-                if result.finish_reason not in (None, "stop", "eos"):
-                    result.text = ""
-        result_iter = iter(result.text for result in results)
-        task_df["text_content"] = [next(result_iter) if is_valid else "" for is_valid in valid_mask]
+                result.finalize_parse35(recover_partial_pages=self.recover_partial_pages)
+        result_iter = iter(results)
+        ordered = [page if page is not None else next(result_iter) for page in pages]
+        task_df["text_content"] = [page.text for page in ordered]
+        if parse35:
+            task_df["materialize_error"] = pd.array([page.materialize_error for page in ordered], dtype="string")
+            task_df["partial_reason"] = pd.array([page.partial_reason for page in ordered], dtype="string")
 
         metadata = dict(task._metadata)
         metadata["proc_size"] = list(self.proc_size)

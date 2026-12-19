@@ -64,6 +64,10 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         Width and height in pixels of the box the page must fit inside.
     inference_server_sampling_params
         Overrides for Parse 3.5 generation settings on a compatible server.
+    verify_blank_pages
+        Skip inference for all-white Parse 3.5 pages with an empty PDF text layer.
+    recover_partial_pages
+        Retain usable blocks from stopped Parse 3.5 responses as labeled partials.
     backend
         Inference backend: ``"vllm"`` (recommended) or ``"hf"``.
     pdfs_per_task
@@ -129,6 +133,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     parse_version: ParseVersion = field(default="1.x", kw_only=True)
     raster_max_size: tuple[int, int] = field(default=DEFAULT_RASTER_MAX_SIZE, kw_only=True)
     inference_server_sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
+    verify_blank_pages: bool = field(default=False, kw_only=True)
+    recover_partial_pages: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -144,8 +150,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 raise ValueError(msg)
             if self.model_path == DEFAULT_MODEL_PATH:
                 self.model_path = "nvidia/Nemotron-3.5-Parse"
-        elif self.inference_server_sampling_params:
-            msg = "Sampling overrides require served Parse 3.5"
+        elif self.inference_server_sampling_params or self.verify_blank_pages or self.recover_partial_pages:
+            msg = "Sampling overrides require served Parse 3.5, as do blank verification and partial recovery"
             raise ValueError(msg)
         elif self.max_tokens is None:
             self.max_tokens = DEFAULT_MAX_TOKENS
@@ -165,6 +171,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             dpi=self.dpi,
             max_pages=self.max_pages,
             raster_max_size=self.raster_max_size,
+            track_pages=self.parse_version == "3.5",
+            verify_blank_pages=self.verify_blank_pages,
         )
         if self.inference_server_endpoint is None:
             self._inference = NemotronParseInferenceStage(
@@ -191,6 +199,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 max_tokens=self.max_tokens,
                 parse_version=self.parse_version,
                 sampling_params=self.inference_server_sampling_params,
+                recover_partial_pages=self.recover_partial_pages,
             )
             self.max_tokens = client.max_tokens
             self._inference = client.with_(num_workers=self.inference_server_client_num_workers)

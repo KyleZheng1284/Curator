@@ -171,7 +171,11 @@ pipeline.add_stage(
         max_pages=50,
     )
 )
-pipeline.add_stage(InterleavedParquetWriterStage(path="/data/parsed_pdfs", materialize_on_write=False))
+pipeline.add_stage(
+    InterleavedParquetWriterStage(
+        path="/data/parsed_pdfs", materialize_on_write=False, on_materialize_error="warn"
+    )
+)
 pipeline.run(RayDataExecutor())
 ```
 
@@ -179,14 +183,50 @@ This example renders only the first 50 pages of each PDF at up to 200 DPI,
 fitting each page within 1024 × 1024 pixels. Adjust `max_pages` for longer
 documents. `inference_batch_size` limits concurrent page requests per HTTP
 worker; `inference_server_client_num_workers` sets the number of workers.
-The 3.5 prompt always requests text inside pictures. The reader skips incomplete
-generations such as length stops, so a page without output is not necessarily blank.
+The 3.5 prompt always requests text inside pictures.
 
 For Curator-managed Dynamo instead, set `checkpoint` to the complete local
 3.5 checkpoint directory accessible to serving workers. Use
 `create_nemotron_parse_inference_server(nemotron_parse_path=checkpoint, model_path=checkpoint, model_name="nemotron-parse")`
 as a context manager. Pass `server.endpoint` instead of the external URL and
 run the pipeline inside the `with` block so the server stays available.
+
+#### Check Page Outcomes
+
+With `parse_version="3.5"`, `page_number` and `source_ref.page` use the
+zero-based physical page index in the PDF. If rendering stops early, the
+remaining pages up to `max_pages` keep their original positions.
+
+Read the JSON in the metadata row's `text_content`. Its `page_outcomes` list
+contains `page_number`, `status`, and `reason` for each selected page:
+
+- `populated`: The reader extracted content.
+- `partial`: The reader recovered usable blocks from a generation stopped
+  for length or repetition. The content may be incomplete.
+- `empty`: The reader verified that the source page rendered entirely white
+  and contained no PDF text. A blank model response alone is not enough.
+- `failed`: The page failed to render or produce usable output. The failure
+  row includes `materialize_error`.
+
+The writer's default error policy stops the job on a failure row. The example
+uses `on_materialize_error="warn"` to keep these rows for inspection.
+
+To check coverage after the example run, map each manifest `file_name` to its
+page count after applying `max_pages`, and pass the paths to the output Parquet
+files. This example assumes `document.pdf` has three pages:
+
+```python
+from glob import glob
+
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.validation import validate_page_outputs
+
+expected_pages: dict[str, int] = {"document.pdf": 3}
+output_paths: list[str] = glob("/data/parsed_pdfs/**/*.parquet", recursive=True)
+counts = validate_page_outputs(expected_pages=expected_pages, output_paths=output_paths)
+```
+
+Check the returned counts by status. Validation can pass even when some pages
+are `failed` or `partial`.
 
 ### Example: CC-MAIN PDF Dump
 
@@ -236,6 +276,8 @@ NemotronParsePDFReader(
 | `dpi` | int | `300` | Render DPI for PDF pages. |
 | `raster_max_size` | tuple[int, int] | `(1664, 2048)` | Maximum width and height in pixels. Rendering preserves the page aspect ratio. |
 | `max_pages` | int | `50` | Maximum pages rendered per PDF; longer PDFs are truncated. |
+| `verify_blank_pages` | bool | `False` | Set `verify_blank_pages=True` on the 3.5 Python reader to check the source before reporting `empty`. |
+| `recover_partial_pages` | bool | `False` | Set `recover_partial_pages=True` on the 3.5 Python reader to retain recoverable content as `partial`. |
 | `inference_batch_size` | int | `4` | Pages per HF pass or concurrent page requests per HTTP worker. The HTTP stage warns below the validated starting point of 32. |
 | `max_num_seqs` | int | `64` | Maximum concurrent vLLM sequences. |
 | `max_tokens` | int \| None | `None` | Maximum output tokens per page. Uses 8,192 for v1.2 or the model package default for 3.5. |
@@ -255,13 +297,25 @@ NemotronParsePDFReader(
 
 ### Failure Behavior
 
-PDF read and render failures happen in `PDFPreprocessStage`, before inference,
+For `parse_version="1.x"`, PDF read and render failures happen in `PDFPreprocessStage`, before inference,
 so they behave identically for in-process and inference-server runs: the bad PDF
 is skipped, and a task with no renderable PDFs returns no output. After vLLM or
 HTTP retries—or the Hugging Face single-page fallback—are exhausted, inference
 failures raise the task instead of emitting a partially parsed document. The
 executor's failure policy determines whether the overall run stops or records
 that task as failed.
+
+For `parse_version="3.5"`, include the original positive `num_pages` in
+each single-PDF manifest entry to preserve failure rows even when the PDF
+cannot be opened. The reader raises an error if the count disagrees with
+the PDF or if neither source supplies a count. Apply `max_pages` only in
+the reader, not to the manifest count.
+
+The reader keeps completed pages and resumes after a crashed or stalled page.
+It allows up to three render processes per PDF, 60 seconds without progress
+and 180 seconds total. Pages that still cannot be rendered are `failed`.
+The same status covers exhausted transient HTTP retries. Authentication
+and configuration errors still raise the task.
 
 ### Tune In-Process vLLM
 
@@ -425,7 +479,7 @@ print(f"{output_tokens_per_second:.2f} output tokens/s")
 The HF backend records image-loading and page-count metrics, but it does not expose token, character, truncation, or retry metrics. The HTTP stage reports server-request time rather than in-process image-loading or vLLM-engine time.
 </Note>
 
-Use the quality signals alongside throughput. A high `num_output_length_truncated` value means outputs are reaching the configured `max_tokens` limit (8,192 by default for v1.2) and warrants inspection of those pages; `num_empty_outputs` and `num_skipped_pages` identify model-output and image failures that raw pages-per-second figures can hide. HTTP request failures are not counted as partial successes: after retries are exhausted, the task raises.
+Use the quality signals alongside throughput. A high `num_output_length_truncated` value means outputs are reaching the configured `max_tokens` limit (8,192 by default for v1.2) and warrants inspection of those pages. Inspect `num_empty_outputs` and `num_skipped_pages` alongside the 3.5 page outcomes: skipped images can include verified blank pages.
 
 ## Retry Behavior
 
@@ -433,7 +487,7 @@ There are three separate retry paths:
 
 1. **Engine startup:** `create_vllm_llm()` chooses a new `MASTER_PORT` and retries up to `max_port_retries=3` times for direct address-in-use errors or vLLM v1's wrapped `Engine core initialization failed` error. Retries wait two to five seconds with jitter. Known non-retryable failures, including out-of-memory, device-side assertion, and invalid configuration errors, are raised immediately.
 2. **Inference:** vLLM generation is attempted up to three times. After a failed attempt, the stage resets the engine before retrying. Successful retries contribute to the `vllm_retries` task metric; the final exception is raised after the third failed attempt.
-3. **HTTP requests:** `NemotronParseHTTPClientStage` uses the existing `AsyncOpenAIClient` exponential-backoff retry behavior. Configure the retry count with `inference_server_max_retries`; a request that still fails raises the task so the pipeline cannot silently emit a partial document.
+3. **HTTP requests:** `NemotronParseHTTPClientStage` uses the existing `AsyncOpenAIClient` exponential-backoff retry behavior. Configure the retry count with `inference_server_max_retries`. See [Failure Behavior](#failure-behavior) for the differences between 1.x and 3.5.
 
 If startup retries are exhausted, first check the worker log for the original failure. For repeated port collisions, reduce the number of vLLM replicas starting simultaneously or set a larger stage-level `max_port_retries` through `engine_kwargs`. Do not mask CUDA out-of-memory or invalid-model errors by increasing retries; tune memory-related engine settings or correct the model configuration instead.
 

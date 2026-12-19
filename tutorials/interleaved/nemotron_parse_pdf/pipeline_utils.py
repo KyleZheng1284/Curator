@@ -132,6 +132,7 @@ def create_nemotron_parse_pdf_pipeline(
         InterleavedParquetWriterStage(
             path=args.output_dir,
             materialize_on_write=False,
+            on_materialize_error="warn" if getattr(args, "parse_version", "1.x") == "3.5" else "error",
         )
     )
     return pipeline
