@@ -183,10 +183,20 @@ This example renders only the first 50 pages of each PDF at up to 200 DPI,
 fitting each page within 1024 × 1024 pixels. Adjust `max_pages` for longer
 documents. The 3.5 prompt always requests text inside pictures.
 
-`inference_server_client_num_workers` sets the number of HTTP workers. Within
-each task, `inference_batch_size` limits how many page requests each worker
-can have in progress, including request preparation and base64 encoding.
-It does not limit PDF size or split documents across tasks or output samples.
+`inference_server_client_num_workers` sets the size of the fixed HTTP worker
+pool. The keyword-only Python argument `inference_server_concurrent_tasks`
+limits how many independent PDF groups each worker (Ray actor) can process
+at once. It defaults to `1` and requires a positive integer, not a Boolean.
+Values above `1` require served Parse 3.5 on Ray Data.
+
+All groups on a worker share one `inference_batch_size` limit on concurrent
+page requests, including request preparation and base64 encoding. For example,
+with `inference_server_concurrent_tasks=4` and `inference_batch_size=32`,
+16 workers still allow at most 16 × 32 = 512 concurrent requests.
+
+Each completed group can move on to postprocessing and writing independently.
+The reader does not stream partially processed PDFs or guarantee group order.
+Overlapping more groups can increase memory use.
 
 To change lossless PNG compression for pages sent to the server, pass
 `page_png_compress_level` by keyword to `NemotronParsePDFReader` in Python.
@@ -300,6 +310,7 @@ NemotronParsePDFReader(
 | `inference_server_model_name` | str \| None | `None` | Served model name; defaults to `model_path`. |
 | `inference_server_sampling_params` | dict | `{}` | Overrides for 3.5 generation settings. Set `max_tokens` separately. |
 | `inference_server_client_num_workers` | int | `4` | Fixed HTTP stage workers. Set to `4 * num_gpus` for production. |
+| `inference_server_concurrent_tasks` | int | `1` | Maximum concurrent PDF groups per HTTP worker. Values above `1` require served Parse 3.5 on Ray Data. |
 | `inference_server_request_timeout_s` | float | `300.0` | Per-page HTTP request timeout. |
 | `inference_server_max_retries` | int | `3` | Retries for transient HTTP failures. |
 

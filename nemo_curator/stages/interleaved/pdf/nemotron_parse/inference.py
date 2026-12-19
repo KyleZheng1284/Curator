@@ -21,10 +21,12 @@ import base64
 import contextlib
 import importlib.metadata
 import io
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
-from itertools import islice
+from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
@@ -43,7 +45,9 @@ from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import AsyncGenerator, Iterable, Iterator
+
+    from nemo_curator.backends.base import WorkerMetadata
 
 DEFAULT_MODEL_PATH = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
 ParseVersion = Literal["1.x", "3.5"]
@@ -467,6 +471,48 @@ class _HTTPPageResult:
         self.materialize_error = reason if reason in ("length", "repetition") else "incomplete_generation"
 
 
+def _validate_concurrent_tasks(limit: int, version: ParseVersion) -> None:
+    if type(limit) is not int or limit < 1:
+        msg = "inference_server_concurrent_tasks must be a positive integer"
+        raise ValueError(msg)
+    if limit > 1 and version != "3.5":
+        msg = "inference_server_concurrent_tasks above 1 requires served Parse 3.5"
+        raise ValueError(msg)
+
+
+class _RequestBudget:
+    """FIFO page admission across the independent event loops of one Ray actor."""
+
+    def __init__(self, capacity: int) -> None:
+        self._available = capacity
+        self._lock = threading.Lock()
+        self._waiting: OrderedDict[asyncio.Event, asyncio.AbstractEventLoop] = OrderedDict()
+
+    @contextlib.asynccontextmanager
+    async def slot(self) -> AsyncGenerator[None, None]:
+        """Hold a credit from before image preparation through the final HTTP attempt."""
+        waiter = None
+        with self._lock:
+            if self._available:
+                self._available -= 1
+            else:
+                waiter = asyncio.Event()
+                self._waiting[waiter] = asyncio.get_running_loop()
+        try:
+            if waiter is not None:
+                await waiter.wait()
+            yield
+        finally:
+            with self._lock:
+                # Cancellation can race with a handoff. Only a queued waiter has no credit to return.
+                if waiter is None or self._waiting.pop(waiter, None) is None:
+                    if self._waiting:
+                        event, loop = self._waiting.popitem(last=False)
+                        loop.call_soon_threadsafe(event.set)
+                    else:
+                        self._available += 1
+
+
 @dataclass
 class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, InterleavedBatch]):
     """Call Nemotron-Parse through an OpenAI-compatible HTTP endpoint.
@@ -479,7 +525,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     For Parse 1.x, a page request that still fails after retries raises the whole task.
     With ``parse_version="3.5"``, the model package supplies the single-pass
     prompt and sampling defaults. ``inference_batch_size`` bounds page preparation
-    and in-flight requests within each task. Page failures are recorded in ``materialize_error``.
+    and in-flight requests across up to ``concurrent_tasks`` groups per Ray Data actor.
+    Page failures are recorded in ``materialize_error``.
     Set ``recover_partial_pages=True`` to keep verified blocks from length or
     repetition stops and record the stop in ``partial_reason``.
     """
@@ -498,6 +545,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     parse_version: ParseVersion = field(default="1.x", kw_only=True)
     sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
     recover_partial_pages: bool = field(default=False, kw_only=True)
+    concurrent_tasks: int = field(default=1, kw_only=True)
+    _budget: _RequestBudget | None = field(default=None, init=False, repr=False, compare=False)
     name: str = "nemotron_parse_inference"
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
@@ -507,6 +556,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         if self.inference_batch_size < 1:
             msg = "inference_batch_size must be at least 1"
             raise ValueError(msg)
+        _validate_concurrent_tasks(self.concurrent_tasks, self.parse_version)
         if self.inference_batch_size < _RECOMMENDED_HTTP_CONCURRENCY:
             logger.warning(
                 "NemotronParseHTTPClientStage inference_batch_size={} may underutilize the server; "
@@ -561,7 +611,15 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         return ["data"], []
 
     def ray_stage_spec(self) -> dict[str, Any]:
+        if self.concurrent_tasks > 1:
+            return {"is_actor_stage": True, "actor_concurrency": self.concurrent_tasks}
         return {"is_actor_stage": False}
+
+    def setup(self, worker_metadata: WorkerMetadata | None = None) -> None:
+        """Create the shared budget on the worker, after stage serialization."""
+        super().setup(worker_metadata)
+        if self.concurrent_tasks > 1:
+            self._budget = _RequestBudget(self.inference_batch_size)
 
     async def _query_page(
         self,
@@ -611,28 +669,41 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         )
 
     async def _query_parse35(
-        self, client: AsyncOpenAIClient, images: Iterable[tuple[bytes, str]]
+        self, client: AsyncOpenAIClient, images: Iterable[tuple[bytes, str]], page_count: int | None
     ) -> list[_HTTPPageResult]:
-        # The HTTP semaphore is acquired after encoding, so admit pages before reading their bytes.
+        if self.concurrent_tasks > 1 and self._budget is None:
+            msg = "Concurrent PDF groups require worker setup before inference"
+            raise RuntimeError(msg)
         remaining = enumerate(images)
-        pending: dict[asyncio.Task[_HTTPPageResult], int] = {}
         results: dict[int, _HTTPPageResult] = {}
+
+        # Each iterator belongs to one event loop. Reserve work before waiting for a
+        # credit so a finished group need not wait behind another group's last page.
+        work = count() if page_count is None else iter(range(page_count))
+
+        async def query() -> None:
+            for _ in work:
+                async with self._budget.slot() if self._budget else contextlib.nullcontext():
+                    item = next(remaining, None)
+                    if item is None:
+                        return
+                    index, image = item
+                    results[index] = await self._query_page(client, *image)
+                    del item, image
+
+        workers = self.inference_batch_size if page_count is None else min(self.inference_batch_size, page_count)
+        pending = [asyncio.create_task(query()) for _ in range(workers)]
         try:
-            while True:
-                for index, image in islice(remaining, self.inference_batch_size - len(pending)):
-                    pending[asyncio.create_task(self._query_page(client, *image))] = index
-                if not pending:
-                    break
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for request in sorted(done, key=pending.__getitem__):
-                    results[pending.pop(request)] = request.result()
+            await asyncio.gather(*pending)
         finally:
             for request in pending:
                 request.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
         return [results[index] for index in range(len(results))]
 
-    async def _query_pages(self, images: Iterable[tuple[bytes, str]]) -> list[_HTTPPageResult]:
+    async def _query_pages(
+        self, images: Iterable[tuple[bytes, str]], *, page_count: int | None = None
+    ) -> list[_HTTPPageResult]:
         client = AsyncOpenAIClient(
             max_concurrent_requests=self.inference_batch_size,
             max_retries=self.max_retries,
@@ -643,7 +714,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         )
         try:
             if self.parse_version == "3.5":
-                return await self._query_parse35(client, images)
+                return await self._query_parse35(client, images, page_count)
             return list(
                 await asyncio.gather(
                     *(self._query_page(client, image_bytes, content_type) for image_bytes, content_type in images)
@@ -705,7 +776,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images))
+        results = asyncio.run(self._query_pages(images, page_count=len(task_df)))
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(

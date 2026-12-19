@@ -119,9 +119,21 @@ python tutorials/interleaved/nemotron_parse_pdf/main.py \
 
 The example processes the first 50 pages per PDF. Increase `--max-pages` if
 needed. With `--inference-batch-size 32`, each of the four HTTP workers can
-have up to 32 page requests in progress within a task, including request
-preparation and base64 encoding. This limit does not cap PDF size or split
-documents across tasks or output samples.
+have up to 32 page requests in progress across all its tasks, including
+request preparation and base64 encoding.
+
+In Python, the keyword-only `NemotronParsePDFReader` argument
+`inference_server_concurrent_tasks` limits how many independent PDF groups
+each worker in the fixed HTTP pool can process at once. It defaults to `1`
+and requires a positive integer, not a Boolean. Values above `1` require
+served Parse 3.5 on Ray Data. There is no corresponding CLI flag.
+
+All groups on a worker share its `inference_batch_size` limit. For example,
+with `inference_server_concurrent_tasks=4` and `inference_batch_size=32`,
+16 workers still allow at most 16 × 32 = 512 concurrent requests. Each
+completed group can move on to postprocessing and writing independently.
+The reader does not stream partially processed PDFs or guarantee group order.
+Overlapping more groups can increase memory use.
 
 In Python, `NemotronParsePDFReader` accepts the keyword-only argument
 `page_png_compress_level` (`None` for Pillow's default or an integer from

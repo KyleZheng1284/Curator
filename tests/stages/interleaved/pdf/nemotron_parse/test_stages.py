@@ -23,7 +23,7 @@ import io
 import json
 import zipfile
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -617,6 +617,46 @@ class TestNemotronParseInferenceStageMetrics:
 
 
 class TestNemotronParseHTTPClientStage:
+    @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+    def test_invalid_group_limit(self, limit: object) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+        with pytest.raises(ValueError, match="inference_server_concurrent_tasks"):
+            NemotronParsePDFReader(
+                manifest_path="manifest.jsonl",
+                parse_version="3.5",
+                inference_server_endpoint="http://localhost/v1",
+                inference_server_concurrent_tasks=cast("int", limit),
+            )
+
+    @pytest.mark.parametrize("endpoint", [None, "http://localhost/v1"])
+    def test_group_overlap_requires_served_parse35(self, endpoint: str | None) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+        with pytest.raises(ValueError, match="inference_server_concurrent_tasks"):
+            NemotronParsePDFReader(
+                manifest_path="manifest.jsonl", inference_server_endpoint=endpoint, inference_server_concurrent_tasks=2
+            )
+
+    def test_concurrent_groups_preserve_actor_count_and_request_limit(self) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import NemotronParseHTTPClientStage
+
+        pytest.importorskip("nemotron_parse.inference")
+        reader = NemotronParsePDFReader(
+            manifest_path="manifest.jsonl",
+            parse_version="3.5",
+            inference_server_endpoint="http://localhost/v1",
+            inference_server_client_num_workers=16,
+            inference_server_concurrent_tasks=4,
+            inference_batch_size=32,
+        )
+        client = reader.decompose()[2]
+        assert isinstance(client, NemotronParseHTTPClientStage)
+        assert client.num_workers() == 16
+        assert client.inference_batch_size == 32
+        assert client.ray_stage_spec() == {"is_actor_stage": True, "actor_concurrency": 4}
+
     def test_parse35_requires_serving(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
 
@@ -672,6 +712,7 @@ class TestNemotronParseHTTPClientStage:
         assert isinstance(client, NemotronParseHTTPClientStage)
         assert isinstance(decoder, NemotronParsePostprocessStage)
         assert client.num_workers() == 16
+        assert client.ray_stage_spec() == {"is_actor_stage": False}
         image = Image.new("RGB", (200, 100), "blue")
         png = image_to_bytes(image)
         raw = (

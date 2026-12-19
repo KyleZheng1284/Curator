@@ -26,6 +26,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
     NemotronParseHTTPClientStage,
     NemotronParseInferenceStage,
     ParseVersion,
+    _validate_concurrent_tasks,
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
@@ -105,6 +106,9 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_client_num_workers
         Fixed number of concurrent HTTP client stage workers. Use four times
         the number of inference GPUs.
+    inference_server_concurrent_tasks
+        Maximum simultaneous PDF groups per served 3.5 Ray Data worker.
+        All groups share the worker's ``inference_batch_size`` request limit.
     """
 
     manifest_path: str | None = None
@@ -138,6 +142,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     verify_blank_pages: bool = field(default=False, kw_only=True)
     recover_partial_pages: bool = field(default=False, kw_only=True)
     page_png_compress_level: int | None = field(default=None, kw_only=True)
+    inference_server_concurrent_tasks: int = field(default=1, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -147,6 +152,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         if self.parse_version not in ("1.x", "3.5"):
             msg = "parse_version must be '1.x' or '3.5'"
             raise ValueError(msg)
+        _validate_concurrent_tasks(self.inference_server_concurrent_tasks, self.parse_version)
         if self.parse_version == "3.5":
             if not self.inference_server_endpoint:
                 msg = "Parse 3.5 requires inference_server_endpoint"
@@ -205,6 +211,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 parse_version=self.parse_version,
                 sampling_params=self.inference_server_sampling_params,
                 recover_partial_pages=self.recover_partial_pages,
+                concurrent_tasks=self.inference_server_concurrent_tasks,
             )
             self.max_tokens = client.max_tokens
             self._inference = client.with_(num_workers=self.inference_server_client_num_workers)
