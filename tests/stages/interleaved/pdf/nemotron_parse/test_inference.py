@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -25,6 +27,7 @@ _BLOCK = f"<x_0.00><y_0.00>{_TEXT}<x_1.00><y_0.50><class_Text>"
 
 def _stage(
     *,
+    inference_batch_size: int = 4,
     recover_partial_pages: bool = False,
     max_tokens: int | None = None,
     sampling_params: dict[str, Any] | None = None,
@@ -34,6 +37,7 @@ def _stage(
         endpoint=_ENDPOINT,
         model_name="parse",
         parse_version="3.5",
+        inference_batch_size=inference_batch_size,
         max_tokens=max_tokens,
         recover_partial_pages=recover_partial_pages,
         sampling_params=sampling_params or {},
@@ -59,6 +63,95 @@ def _batch(*pages: dict[str, object]) -> InterleavedBatch:
 def _response(text: str, reason: str = "stop") -> SimpleNamespace:
     choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=reason)
     return SimpleNamespace(choices=[choice], usage=None)
+
+
+def test_page_window_bounds_preparation_and_refills_before_slow_page_finishes() -> None:
+    stage = _stage(inference_batch_size=2)
+    completed: list[str] = []
+    prepared: list[str] = []
+    active = peak = 0
+    refilled = asyncio.Event()
+
+    class Image(bytes):
+        def __bytes__(self) -> bytes:
+            prepared.append(self.decode())
+            assert len(prepared) - len(completed) <= stage.inference_batch_size
+            return super().__bytes__()
+
+    task = _batch({}, {"materialize_error": "failed"}, {}, {"source_ref": _BLANK}, {}, {})
+    frame = task.to_pandas()
+    frame["binary_content"] = [Image(b"slow"), None, Image(b"fast"), None, Image(b"third"), Image(b"last")]
+    task.data = frame
+
+    async def create(*, messages: list[dict[str, Any]], **_kwargs: object) -> SimpleNamespace:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        url = messages[0]["content"][1]["image_url"]["url"]
+        page = base64.b64decode(url.split(",", 1)[1]).decode()
+        if page == "slow":
+            await asyncio.wait_for(refilled.wait(), timeout=2)
+        elif page == "fast":
+            await asyncio.sleep(0)
+            assert encode.call_count == 2
+        elif page == "third":
+            refilled.set()
+        active -= 1
+        completed.append(page)
+        response = _response(page, "length" if page == "last" else "stop")
+        response.usage = SimpleNamespace(prompt_tokens=3, completion_tokens=2)
+        return response
+
+    with (
+        patch("nemo_curator.models.client.openai_client.AsyncOpenAI") as sdk,
+        patch.object(base64, "b64encode", wraps=base64.b64encode) as encode,
+        patch.object(stage, "_log_metrics") as log_metrics,
+    ):
+        sdk.return_value.chat.completions.create = create
+        sdk.return_value.close = AsyncMock()
+        result = stage.process(task)
+    sdk.return_value.close.assert_awaited_once()
+    assert peak == stage.inference_batch_size
+    assert prepared == ["slow", "fast", "third", "last"]
+    assert completed[:2] == ["fast", "third"]
+    assert result is not None
+    table = result.to_pyarrow()
+    assert table["text_content"].to_pylist() == ["slow", "", "fast", "", "third", ""]
+    assert table["materialize_error"].to_pylist() == [None, "failed", None, None, None, "length"]
+    assert table["source_ref"][3].as_py() == _BLANK
+    metrics = log_metrics.call_args.args[0]
+    assert (metrics["num_input_pages"], metrics["num_valid_pages"], metrics["num_skipped_pages"]) == (6, 4, 2)
+    assert (metrics["total_prompt_tokens"], metrics["total_output_tokens"]) == (12, 8)
+    assert metrics["total_output_chars"] == len("slowfastthirdlast")
+    assert metrics["num_output_length_truncated"] == 1
+    assert metrics["num_empty_outputs"] == 0
+
+
+def test_fatal_request_cancels_and_drains_siblings_before_client_close() -> None:
+    events: list[str] = []
+    error = APIStatusError("unauthorized", response=Mock(status_code=401), body=None)
+
+    async def create(**_kwargs: object) -> SimpleNamespace:
+        events.append("start")
+        if len(events) == 1:
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=2)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0)
+                events.append("cancelled")
+                raise
+        raise error
+
+    async def close() -> None:
+        events.append("closed")
+
+    with patch("nemo_curator.models.client.openai_client.AsyncOpenAI") as sdk:
+        sdk.return_value.chat.completions.create = create
+        sdk.return_value.close = close
+        with pytest.raises(APIStatusError) as caught:
+            _stage(inference_batch_size=2).process(_batch({}, {}, {}, {}))
+    assert caught.value is error
+    assert events == ["start", "start", "cancelled", "closed"]
 
 
 @pytest.mark.parametrize(("error", "source"), [("render_failed", None), (None, _BLANK)])

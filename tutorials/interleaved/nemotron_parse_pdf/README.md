@@ -118,7 +118,15 @@ python tutorials/interleaved/nemotron_parse_pdf/main.py \
 ```
 
 The example processes the first 50 pages per PDF. Increase `--max-pages` if
-needed. Each of the four HTTP workers can send up to 32 concurrent requests.
+needed. With `--inference-batch-size 32`, each of the four HTTP workers can
+have up to 32 page requests in progress within a task, including request
+preparation and base64 encoding. This limit does not cap PDF size or split
+documents across tasks or output samples.
+
+In Python, `NemotronParsePDFReader` accepts the keyword-only argument
+`page_png_compress_level` (`None` for Pillow's default or an integer from
+0 to 9). It controls lossless PNG compression for pages sent to the 3.5
+server, not output image crops. There is no corresponding CLI flag.
 
 For Curator-managed Dynamo, replace `--inference-server-endpoint http://localhost:8000/v1`
 with `--nemotron-parse-path /path/to/checkpoint --model-path /path/to/checkpoint`.

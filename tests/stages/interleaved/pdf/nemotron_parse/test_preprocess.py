@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 import pytest
 from PIL import Image
 
-from nemo_curator.stages.interleaved.pdf.nemotron_parse import preprocess
+from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader, preprocess
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
 from nemo_curator.tasks import FileGroupTask
 
@@ -90,6 +90,49 @@ def test_tracking_preserves_stock_png_and_legacy_schema(pdf_dir: str) -> None:
     assert tracked is not None
     assert "materialize_error" not in legacy.get_columns()
     assert tracked.to_pyarrow().to_pylist() == [{**legacy.to_pyarrow().to_pylist()[0], "materialize_error": None}]
+
+
+@pytest.mark.parametrize("level", [0, 1, 9])
+def test_page_transport_batches_keep_pixels_and_positions(pdf_dir: str, level: int) -> None:
+    """Both exact and trailing Arrow batches retain physical positions and verified blanks."""
+    pytest.importorskip("nemotron_parse.inference")
+    reader = NemotronParsePDFReader(
+        manifest_path="test.jsonl",
+        pdf_dir=pdf_dir,
+        inference_server_endpoint="http://localhost/v1",
+        parse_version="3.5",
+        verify_blank_pages=True,
+        inference_batch_size=2,
+        page_png_compress_level=level,
+    )
+    stage = reader.decompose()[1]
+    assert isinstance(stage, PDFPreprocessStage)
+    result = stage.process(_task())
+    assert result is not None
+    table = result.to_pyarrow()
+    assert [len(chunk) for chunk in table["binary_content"].chunks] == [2, 2]
+    assert table["position"].to_pylist() == [0, 1, 2, 3]
+    assert table["source_ref"].to_pylist() == ['{"verified_blank":true}', None, None, '{"verified_blank":true}']
+    default = PDFPreprocessStage(pdf_dir=pdf_dir, track_pages=True, max_pages=3, page_batch_size=2).process(_task())
+    assert default is not None
+    original = default.to_pyarrow()["binary_content"]
+    assert [len(chunk) for chunk in original.chunks] == [2, 1]
+    for i in (1, 2):
+        with Image.open(io.BytesIO(original[i].as_py())) as image:
+            buf = io.BytesIO()
+            image.save(buf, format="PNG", compress_level=level)
+            assert table["binary_content"][i].as_py() == buf.getvalue()
+
+
+@pytest.mark.parametrize("level", [-1, 10, True, 1.5, "1"])
+def test_invalid_page_compression_rejected(level: int) -> None:
+    with pytest.raises(ValueError, match="page_png_compress_level"):
+        PDFPreprocessStage(track_pages=True, page_png_compress_level=level)
+
+
+def test_legacy_reader_rejects_page_compression() -> None:
+    with pytest.raises(ValueError, match="page_png_compress_level"):
+        NemotronParsePDFReader(manifest_path="test.jsonl", page_png_compress_level=1)
 
 
 def test_unavailable_text_layer_retains_png(pdf_dir: str, monkeypatch: pytest.MonkeyPatch) -> None:

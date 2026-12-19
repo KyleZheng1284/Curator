@@ -62,6 +62,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         endpoint and uses the model's single-pass prompt including picture text.
     raster_max_size
         Width and height in pixels of the box the page must fit inside.
+    page_png_compress_level
+        Lossless PNG level (0-9) for served 3.5 page transport. None uses Pillow's default.
     inference_server_sampling_params
         Overrides for Parse 3.5 generation settings on a compatible server.
     verify_blank_pages
@@ -135,6 +137,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
     verify_blank_pages: bool = field(default=False, kw_only=True)
     recover_partial_pages: bool = field(default=False, kw_only=True)
+    page_png_compress_level: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -173,6 +176,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             raster_max_size=self.raster_max_size,
             track_pages=self.parse_version == "3.5",
             verify_blank_pages=self.verify_blank_pages,
+            page_png_compress_level=self.page_png_compress_level,
+            page_batch_size=self.inference_batch_size,
         )
         if self.inference_server_endpoint is None:
             self._inference = NemotronParseInferenceStage(

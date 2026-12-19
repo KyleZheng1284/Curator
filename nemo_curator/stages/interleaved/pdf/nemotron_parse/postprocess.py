@@ -85,16 +85,19 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
         sample, url, name = (str(pages[key].iloc[0]) for key in ("sample_id", "url", "pdf_name"))
         rows = build_interleaved_rows(sample, url, name, [], [])
         outcomes = []
-        for number, page in enumerate(pages.to_dict("records")):
+        # Keep the PNG buffers in Arrow until the individual page needs decoding.
+        images = pages["binary_content"].array
+        for number, page in enumerate(pages.drop(columns="binary_content").to_dict("records")):
             error = page.get("materialize_error")
             partial = page.get("partial_reason")
             elements = []
             if page.get("source_ref") == _VERIFIED_BLANK and not error:
                 status, reason = "empty", "verified_blank"
             else:
-                if not error and page["binary_content"] and page["text_content"]:
+                png = images[number]
+                if not error and page["text_content"] and isinstance(png, bytes):
                     try:
-                        with Image.open(io.BytesIO(page["binary_content"])) as image:
+                        with Image.open(io.BytesIO(png)) as image:
                             elements = build_interleaved_rows(
                                 sample,
                                 url,

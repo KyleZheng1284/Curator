@@ -181,9 +181,16 @@ pipeline.run(RayDataExecutor())
 
 This example renders only the first 50 pages of each PDF at up to 200 DPI,
 fitting each page within 1024 × 1024 pixels. Adjust `max_pages` for longer
-documents. `inference_batch_size` limits concurrent page requests per HTTP
-worker; `inference_server_client_num_workers` sets the number of workers.
-The 3.5 prompt always requests text inside pictures.
+documents. The 3.5 prompt always requests text inside pictures.
+
+`inference_server_client_num_workers` sets the number of HTTP workers. Within
+each task, `inference_batch_size` limits how many page requests each worker
+can have in progress, including request preparation and base64 encoding.
+It does not limit PDF size or split documents across tasks or output samples.
+
+To change lossless PNG compression for pages sent to the server, pass
+`page_png_compress_level` by keyword to `NemotronParsePDFReader` in Python.
+Level `1` may reduce CPU time but send more bytes. Measure both on your corpus.
 
 For Curator-managed Dynamo instead, set `checkpoint` to the complete local
 3.5 checkpoint directory accessible to serving workers. Use
@@ -278,6 +285,7 @@ NemotronParsePDFReader(
 | `max_pages` | int | `50` | Maximum pages rendered per PDF; longer PDFs are truncated. |
 | `verify_blank_pages` | bool | `False` | Set `verify_blank_pages=True` on the 3.5 Python reader to check the source before reporting `empty`. |
 | `recover_partial_pages` | bool | `False` | Set `recover_partial_pages=True` on the 3.5 Python reader to retain recoverable content as `partial`. |
+| `page_png_compress_level` | int \| None | `None` | For served 3.5 only. Use `None` for Pillow's default or an integer from 0 to 9 for page PNGs sent to the server. Output image crops are unchanged. |
 | `inference_batch_size` | int | `4` | Pages per HF pass or concurrent page requests per HTTP worker. The HTTP stage warns below the validated starting point of 32. |
 | `max_num_seqs` | int | `64` | Maximum concurrent vLLM sequences. |
 | `max_tokens` | int \| None | `None` | Maximum output tokens per page. Uses 8,192 for v1.2 or the model package default for 3.5. |

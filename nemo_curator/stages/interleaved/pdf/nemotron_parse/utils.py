@@ -60,7 +60,11 @@ def _render_scale_to_fit(page: Any, base_scale: float, max_wh: tuple[int, int] |
 
 
 def _bitmap_to_rgb(bitmap: Any) -> Image.Image:  # noqa: ANN401
-    """Convert a pypdfium2 bitmap to an RGB PIL image using OpenCV."""
+    """Convert a PDFium bitmap to an RGB image that owns its pixels."""
+    if bitmap.mode == "BGR":
+        # PDFium can pad rows. frombytes copies the pixels before the bitmap is closed.
+        return Image.frombytes("RGB", (bitmap.width, bitmap.height), bitmap.buffer, "raw", "BGR", bitmap.stride)
+
     try:
         import cv2
     except ImportError as e:
@@ -71,9 +75,6 @@ def _bitmap_to_rgb(bitmap: Any) -> Image.Image:  # noqa: ANN401
     if mode in {"BGRA", "BGRX"}:
         cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA, dst=arr)
         img = Image.fromarray(arr, "RGBA").convert("RGB")
-    elif mode == "BGR":
-        cv2.cvtColor(arr, cv2.COLOR_BGR2RGB, dst=arr)
-        img = Image.fromarray(arr, "RGB")
     else:
         img = Image.fromarray(arr)
         if img.mode != "RGB":
@@ -116,8 +117,8 @@ def render_pdf_pages(
     Follows the same pattern as NeMo-Retriever to avoid two pdfium pitfalls:
     1. Explicitly close each page/bitmap after use so the weakref finalizer
        never fires (avoids SIGABRT in _close_impl during GC).
-    2. Use ``bitmap.to_numpy().copy()`` + OpenCV for BGR->RGB conversion
-       instead of pdfium's ``rev_byteorder`` flag, which triggers a
+    2. Convert BGR to RGB after rendering instead of using PDFium's
+       ``rev_byteorder`` flag, which triggers a
        non-thread-safe code path in CFX_AggDeviceDriver::GetDIBits().
 
     The render scale is capped per page via ``_render_scale_to_fit`` so that
@@ -148,10 +149,11 @@ def render_pdf_pages(
     return images
 
 
-def image_to_bytes(image: Image.Image, fmt: str = "PNG") -> bytes:
+def image_to_bytes(image: Image.Image, fmt: str = "PNG", *, compress_level: int | None = None) -> bytes:
     """Serialize a PIL Image to bytes."""
     buf = io.BytesIO()
-    image.save(buf, format=fmt)
+    options = {} if compress_level is None else {"compress_level": compress_level}
+    image.save(buf, format=fmt, **options)
     return buf.getvalue()
 
 
@@ -394,9 +396,13 @@ def build_interleaved_rows(  # noqa: PLR0913
         if parse35:
             if not raw_output.strip():
                 continue
-            from nemotron_parse.postprocessing import postprocess_document
+            from nemotron_parse.postprocessing import extract_classes_bboxes, postprocess_text
 
-            elements = postprocess_document(raw_output)["blocks"]
+            # The document helper also renders full-page Markdown, converting tables twice.
+            elements: list[dict[str, Any]] = [
+                {"class": cls, "bbox": list(box), "content": postprocess_text(body, cls, table_format="HTML")}
+                for cls, box, body in zip(*extract_classes_bboxes(raw_output), strict=True)
+            ]
             canvas, crop_size = page_img, (page_img.height, page_img.width)
         else:
             elements = parse_nemotron_output(raw_output)

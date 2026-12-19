@@ -24,7 +24,8 @@ import io
 import time
 from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
-from typing import Any, Literal
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
 import pyarrow as pa
@@ -40,6 +41,9 @@ from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import _VERIFIED_BLANK
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 DEFAULT_MODEL_PATH = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
 ParseVersion = Literal["1.x", "3.5"]
@@ -474,7 +478,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     ``proc_size`` must match the served model's image processor.
     For Parse 1.x, a page request that still fails after retries raises the whole task.
     With ``parse_version="3.5"``, the model package supplies the single-pass
-    prompt and sampling defaults. Page failures are recorded in ``materialize_error``.
+    prompt and sampling defaults. ``inference_batch_size`` bounds page preparation
+    and in-flight requests within each task. Page failures are recorded in ``materialize_error``.
     Set ``recover_partial_pages=True`` to keep verified blocks from length or
     repetition stops and record the stop in ``partial_reason``.
     """
@@ -605,7 +610,29 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             finish_reason=getattr(choice, "finish_reason", None),
         )
 
-    async def _query_pages(self, images: list[tuple[bytes, str]]) -> list[_HTTPPageResult]:
+    async def _query_parse35(
+        self, client: AsyncOpenAIClient, images: Iterable[tuple[bytes, str]]
+    ) -> list[_HTTPPageResult]:
+        # The HTTP semaphore is acquired after encoding, so admit pages before reading their bytes.
+        remaining = enumerate(images)
+        pending: dict[asyncio.Task[_HTTPPageResult], int] = {}
+        results: dict[int, _HTTPPageResult] = {}
+        try:
+            while True:
+                for index, image in islice(remaining, self.inference_batch_size - len(pending)):
+                    pending[asyncio.create_task(self._query_page(client, *image))] = index
+                if not pending:
+                    break
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for request in sorted(done, key=pending.__getitem__):
+                    results[pending.pop(request)] = request.result()
+        finally:
+            for request in pending:
+                request.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        return [results[index] for index in range(len(results))]
+
+    async def _query_pages(self, images: Iterable[tuple[bytes, str]]) -> list[_HTTPPageResult]:
         client = AsyncOpenAIClient(
             max_concurrent_requests=self.inference_batch_size,
             max_retries=self.max_retries,
@@ -615,6 +642,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             timeout=self.request_timeout_s,
         )
         try:
+            if self.parse_version == "3.5":
+                return await self._query_parse35(client, images)
             return list(
                 await asyncio.gather(
                     *(self._query_page(client, image_bytes, content_type) for image_bytes, content_type in images)
@@ -647,13 +676,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             "num_empty_outputs": float(sum(not result.text.strip() for result in results)),
         }
 
-    def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
-        task_df = task.to_pandas()
+    def _page_images(self, task_df: pd.DataFrame, pages: list[_HTTPPageResult | None]) -> Iterator[tuple[bytes, str]]:
         parse35 = self.parse_version == "3.5"
-        pages: list[_HTTPPageResult | None] = []
-        images: list[tuple[bytes, str]] = []
-
-        for row in task_df.to_dict("records"):
+        rows = (task_df.iloc[i].to_dict() for i in range(len(task_df))) if parse35 else task_df.to_dict("records")
+        for row in rows:
             if parse35 and (row.get("materialize_error") or row.get("source_ref") == _VERIFIED_BLANK):
                 pages.append(_HTTPPageResult(materialize_error=row.get("materialize_error")))
                 continue
@@ -666,20 +692,27 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 pages.append(_HTTPPageResult(materialize_error="missing_image"))
                 continue
             pages.append(None)
-            images.append((image_bytes, str(row.get("content_type") or "image/png")))
+            yield image_bytes, str(row.get("content_type") or "image/png")
 
-        if not images and not parse35:
-            return None
+    def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
+        task_df = task.to_pandas()
+        parse35 = self.parse_version == "3.5"
+        pages: list[_HTTPPageResult | None] = []
+        images = self._page_images(task_df, pages)
+        if not parse35:
+            images = list(images)
+            if not images:
+                return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images)) if images else []
+        results = asyncio.run(self._query_pages(images))
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
                 results,
                 request_time_s=request_time_s,
                 num_input_pages=len(pages),
-                num_valid_pages=len(images),
+                num_valid_pages=len(results),
             )
         )
 

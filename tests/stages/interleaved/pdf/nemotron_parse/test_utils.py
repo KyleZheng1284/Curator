@@ -20,7 +20,10 @@ import base64
 import io
 import json
 import zipfile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+
+import pytest
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
 from PIL import Image
 
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
+    _bitmap_to_rgb,
     build_canvas,
     build_interleaved_rows,
     crop_to_bbox,
@@ -39,6 +43,38 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     parse_nemotron_output,
     resolve_cc_pdf_zip_path,
 )
+
+
+def test_bgr_rows_ignore_padding_and_own_pixels() -> None:
+    """The source buffer is no longer valid after PDFium closes the bitmap."""
+    buffer = bytearray([3, 2, 1, 99, 6, 5, 4, 99])
+    bitmap = SimpleNamespace(mode="BGR", width=1, height=2, buffer=buffer, stride=4)
+    image = _bitmap_to_rgb(bitmap)
+    buffer[:] = bytes(len(buffer))
+    assert image.mode == "RGB"
+    assert image.tobytes() == bytes([1, 2, 3, 4, 5, 6])
+
+
+def test_parse35_block_content_matches_document_decoder() -> None:
+    """Use the official full document as the oracle for mixed interleaved output."""
+    parser = pytest.importorskip("nemotron_parse.postprocessing")
+    title = "<x_0.00><y_0.00>Heading<x_1.00><y_0.10><class_Title>"
+    raw = (
+        title * 2
+        + r"<x_0.00><y_0.10>\begin{tabular}{ll}A & B \\ 1 & 2\end{tabular}<x_1.00><y_0.50><class_Table>"
+        + "<x_0.00><y_0.50>Caption<x_1.00><y_0.80><class_Picture>"
+        + "<x_0.00><y_0.80>Body<x_1.00><y_1.00><class_Text>"
+    )
+    image = Image.new("RGB", (100, 100), "red")
+    expected = parser.postprocess_document(raw)["blocks"]
+    rows = build_interleaved_rows("doc", "", "doc.pdf", [image], [raw], parse35=True)[1:]
+    assert len(rows) == len(expected)
+    for row, block in zip(rows, expected, strict=True):
+        assert row["element_class"] == block["class"]
+        assert row["text_content"] == block["content"]
+        assert json.loads(row["source_ref"]) == {"page": 0, "bbox": block["bbox"]}
+    (picture,) = [r for r in rows if r["modality"] == "image"]
+    assert picture["binary_content"] == image_to_bytes(image.crop((0, 50, 100, 80)))
 
 
 class TestParseNemotronOutput:
