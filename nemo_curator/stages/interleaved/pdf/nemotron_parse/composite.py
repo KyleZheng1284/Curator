@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from nemo_curator.stages.base import CompositeStage, ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
@@ -24,10 +25,12 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
     DEFAULT_MODEL_PATH,
     NemotronParseHTTPClientStage,
     NemotronParseInferenceStage,
+    ParseVersion,
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import DEFAULT_RASTER_MAX_SIZE
 from nemo_curator.tasks import EmptyTask, InterleavedBatch
 
 
@@ -54,6 +57,13 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         Root directory for JSONL-based PDF datasets (e.g. GitHub PDFs).
     model_path
         HuggingFace model ID or local path.
+    parse_version
+        ``"1.x"`` preserves the original reader. ``"3.5"`` requires a served
+        endpoint and uses the model's single-pass prompt including picture text.
+    raster_max_size
+        Width and height in pixels of the box the page must fit inside.
+    inference_server_sampling_params
+        Overrides for Parse 3.5 generation settings on a compatible server.
     backend
         Inference backend: ``"vllm"`` (recommended) or ``"hf"``.
     pdfs_per_task
@@ -103,7 +113,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     max_pages: int = 50
     inference_batch_size: int = 4
     max_num_seqs: int = 64
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_tokens: int | None = None
     text_in_pic: bool = False
     enforce_eager: bool = False
     min_crop_px: int = 10
@@ -116,12 +126,29 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_client_num_workers: int = 4
     inference_server_request_timeout_s: float = 300.0
     inference_server_max_retries: int = 3
+    parse_version: ParseVersion = field(default="1.x", kw_only=True)
+    raster_max_size: tuple[int, int] = field(default=DEFAULT_RASTER_MAX_SIZE, kw_only=True)
+    inference_server_sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__init__()
         if self.manifest_path is None:
             msg = "manifest_path is required"
             raise ValueError(msg)
+        if self.parse_version not in ("1.x", "3.5"):
+            msg = "parse_version must be '1.x' or '3.5'"
+            raise ValueError(msg)
+        if self.parse_version == "3.5":
+            if not self.inference_server_endpoint:
+                msg = "Parse 3.5 requires inference_server_endpoint"
+                raise ValueError(msg)
+            if self.model_path == DEFAULT_MODEL_PATH:
+                self.model_path = "nvidia/Nemotron-3.5-Parse"
+        elif self.inference_server_sampling_params:
+            msg = "Sampling overrides require served Parse 3.5"
+            raise ValueError(msg)
+        elif self.max_tokens is None:
+            self.max_tokens = DEFAULT_MAX_TOKENS
         self._partitioner = PDFPartitioningStage(
             manifest_path=self.manifest_path,
             pdfs_per_task=self.pdfs_per_task,
@@ -137,6 +164,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             jsonl_base_dir=self.jsonl_base_dir,
             dpi=self.dpi,
             max_pages=self.max_pages,
+            raster_max_size=self.raster_max_size,
         )
         if self.inference_server_endpoint is None:
             self._inference = NemotronParseInferenceStage(
@@ -145,14 +173,14 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 backend=self.backend,
                 inference_batch_size=self.inference_batch_size,
                 max_num_seqs=self.max_num_seqs,
-                max_tokens=self.max_tokens,
+                max_tokens=self.max_tokens if self.max_tokens is not None else DEFAULT_MAX_TOKENS,
                 enforce_eager=self.enforce_eager,
             )
         else:
             if self.inference_server_client_num_workers < 1:
                 msg = "inference_server_client_num_workers must be at least 1"
                 raise ValueError(msg)
-            self._inference = NemotronParseHTTPClientStage(
+            client = NemotronParseHTTPClientStage(
                 endpoint=self.inference_server_endpoint,
                 model_name=self.inference_server_model_name or self.model_path,
                 model_path=self.model_path,
@@ -161,7 +189,11 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 max_retries=self.inference_server_max_retries,
                 inference_batch_size=self.inference_batch_size,
                 max_tokens=self.max_tokens,
-            ).with_(num_workers=self.inference_server_client_num_workers)
+                parse_version=self.parse_version,
+                sampling_params=self.inference_server_sampling_params,
+            )
+            self.max_tokens = client.max_tokens
+            self._inference = client.with_(num_workers=self.inference_server_client_num_workers)
         self._postprocessor = NemotronParsePostprocessStage(
             min_crop_px=self.min_crop_px,
         )

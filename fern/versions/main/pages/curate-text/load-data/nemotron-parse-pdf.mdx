@@ -12,6 +12,8 @@ modality: "universal"
 
 Convert PDF datasets into interleaved Parquet output using NVIDIA's [Nemotron-Parse](https://huggingface.co/nvidia) vision-language model. Unlike traditional text-only PDF parsers, Nemotron-Parse extracts text, images, and reading order in one pass — producing rows directly compatible with the [interleaved dataset](/curate-text/process-data/interleaved) format.
 
+The reader defaults to v1.2. To use a served 3.5 model, see [Single-Pass Parsing with Nemotron-Parse 3.5](#single-pass-parsing-with-nemotron-parse-35).
+
 ## How it Works
 
 `NemotronParsePDFReader` is a composite stage that expands into four underlying sub-stages:
@@ -29,7 +31,7 @@ Choose your PDF source and confirm the prerequisites:
 
 - **GPU**: Required. Use one inference-server model replica per GPU.
 - **Inference server**: Recommended for production. It lets the serving layer batch page requests across pipeline tasks while rendering and postprocessing scale independently. Internal PDF-pipeline comparisons found this to be the better default; benchmark your corpus before further tuning.
-- **In-process inference**: Retained for local validation and debugging. Use vLLM when possible, or set `backend="hf"` when vLLM is unavailable.
+- **In-process inference (v1.2 only)**: Retained for local validation and debugging. Use vLLM when possible, or set `backend="hf"` when vLLM is unavailable.
 - **`pypdfium2`**: Required Python dependency for PDF rendering. Installed automatically with the `interleaved_cpu` or `interleaved_cuda13` extras (e.g., `uv sync --extra interleaved_cuda13`).
 - **OpenCV**: Required for PDF rendering plus the postprocessing color conversion and resizing paths. Install the optional extra with `uv pip install "nemo-curator[cv2]"` (or add `--extra cv2` to a source checkout).
 - **Manifest**: A JSONL file listing the PDFs to process. Each line should specify the PDF location relative to the source directory you choose.
@@ -52,7 +54,7 @@ Pass exactly one of `pdf_dir`, `zip_base_dir`, or `jsonl_base_dir` so the prepro
 | In-process `vllm` | Small local runs or debugging without a separate server lifecycle. |
 | In-process `hf` | Compatibility fallback when vLLM is unavailable. |
 
-For the recommended topology, use a fixed HTTP stage pool of `4 * num_gpus` workers and start with `inference_batch_size=32` concurrent page requests per worker. We validated both 32 and 64 on 8 H100 GPUs and retained 32 because 64 improved aggregate page throughput only slightly while increasing individual request latency. Because the best value depends on the GPU and corpus, benchmark 64 on the target workload and keep it only when it improves throughput without request failures or out-of-memory errors. The in-process stage retries transient port collisions when starting vLLM; non-retryable startup failures fail immediately.
+For the recommended v1.2 topology, use a fixed HTTP stage pool of `4 * num_gpus` workers and start with `inference_batch_size=32` concurrent page requests per worker. We validated both 32 and 64 on 8 H100 GPUs and retained 32 because 64 improved aggregate page throughput only slightly while increasing individual request latency. Because the best value depends on the GPU and corpus, benchmark 64 on the target workload and keep it only when it improves throughput without request failures or out-of-memory errors. The in-process stage retries transient port collisions when starting vLLM; non-retryable startup failures fail immediately.
 
 ---
 
@@ -95,14 +97,14 @@ The server configuration uses Dynamo's TCP request plane, enables multimodal
 vLLM, and sets the frontend and model-worker options needed by Nemotron-Parse.
 The shared `create_nemotron_parse_inference_server` helper owns those
 model-specific settings so tutorials and benchmarks use the same configuration.
-It does not use `dyn_chat_processor`. See the runnable
+The v1.2 configuration does not use `dyn_chat_processor`. See the runnable
 [`main.py`](https://github.com/NVIDIA-NeMo/Curator/blob/main/tutorials/interleaved/nemotron_parse_pdf/main.py)
 source for the complete lifecycle and [Inference Server](/curate-text/synthetic/inference-server)
 for the underlying configuration objects. For executor options, refer to
 [Execution Backends](/reference/infra/execution-backends).
 
-`main.py` always starts Dynamo with vLLM and does not expose a backend option.
-For local validation without an inference server, run `inprocess.py` with
+`main.py` starts Dynamo with vLLM unless you pass `--inference-server-endpoint`.
+For local v1.2 validation without an inference server, run `inprocess.py` with
 `--backend vllm` or `--backend hf`.
 
 The in-process and Ray Serve paths automatically select Triton attention on
@@ -137,6 +139,54 @@ with create_nemotron_parse_inference_server(
         inference_batch_size=32,
     )
 ```
+
+### Single-Pass Parsing with Nemotron-Parse 3.5
+
+Set `parse_version="3.5"` to send each rendered page to an OpenAI-compatible
+3.5 endpoint. Install the official `nemotron_parse` package from the matching
+local 3.5 checkpoint on the driver and all PDF workers. Curator uses the
+package for the full-page prompt, generation defaults, and output decoding.
+
+This example connects to an existing server. Replace `localhost` with a host
+reachable from all workers and use the model name advertised by the server.
+
+```python
+from nemo_curator.backends.ray_data import RayDataExecutor
+from nemo_curator.pipeline import Pipeline
+from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+pipeline = Pipeline(name="nemotron_parse_35")
+pipeline.add_stage(
+    NemotronParsePDFReader(
+        manifest_path="./pdfs.jsonl",
+        pdf_dir="/data/pdfs",
+        parse_version="3.5",
+        inference_server_endpoint="http://localhost:8000/v1",
+        inference_server_model_name="nemotron-parse",
+        inference_server_client_num_workers=4,
+        inference_batch_size=32,
+        dpi=200,
+        raster_max_size=(1024, 1024),
+        max_pages=50,
+    )
+)
+pipeline.add_stage(InterleavedParquetWriterStage(path="/data/parsed_pdfs", materialize_on_write=False))
+pipeline.run(RayDataExecutor())
+```
+
+This example renders only the first 50 pages of each PDF at up to 200 DPI,
+fitting each page within 1024 × 1024 pixels. Adjust `max_pages` for longer
+documents. `inference_batch_size` limits concurrent page requests per HTTP
+worker; `inference_server_client_num_workers` sets the number of workers.
+The 3.5 prompt always requests text inside pictures. The reader skips incomplete
+generations such as length stops, so a page without output is not necessarily blank.
+
+For Curator-managed Dynamo instead, set `checkpoint` to the complete local
+3.5 checkpoint directory accessible to serving workers. Use
+`create_nemotron_parse_inference_server(nemotron_parse_path=checkpoint, model_path=checkpoint, model_name="nemotron-parse")`
+as a context manager. Pass `server.endpoint` instead of the external URL and
+run the pipeline inside the `with` block so the server stays available.
 
 ### Example: CC-MAIN PDF Dump
 
@@ -178,24 +228,27 @@ NemotronParsePDFReader(
 | `pdf_dir` | str \| None | `None` | Directory containing `.pdf` files. |
 | `zip_base_dir` | str \| None | `None` | Root directory of CC-MAIN PDF zip hierarchy. |
 | `jsonl_base_dir` | str \| None | `None` | Root directory of JSONL-encoded PDF datasets. |
-| `model_path` | str | `"nvidia/NVIDIA-Nemotron-Parse-v1.2"` | Local path or HF repo ID for the Nemotron-Parse weights. |
+| `parse_version` | str | `"1.x"` | Set to `"3.5"` for single-pass parsing through an inference server. |
+| `model_path` | str | `"nvidia/NVIDIA-Nemotron-Parse-v1.2"` | Local path or HF repo ID. With `parse_version="3.5"`, defaults to `"nvidia/Nemotron-3.5-Parse"`. |
 | `backend` | str | `"vllm"` | In-process inference backend (`vllm` or `hf`); ignored by the HTTP stage. |
 | `pdfs_per_task` | int | `10` | Number of PDFs grouped into each `FileGroupTask`. |
 | `max_pdfs` | int \| None | `None` | Hard cap on total PDFs processed (debug aid). |
 | `dpi` | int | `300` | Render DPI for PDF pages. |
+| `raster_max_size` | tuple[int, int] | `(1664, 2048)` | Maximum width and height in pixels. Rendering preserves the page aspect ratio. |
 | `max_pages` | int | `50` | Maximum pages rendered per PDF; longer PDFs are truncated. |
 | `inference_batch_size` | int | `4` | Pages per HF pass or concurrent page requests per HTTP worker. The HTTP stage warns below the validated starting point of 32. |
 | `max_num_seqs` | int | `64` | Maximum concurrent vLLM sequences. |
-| `max_tokens` | int | `8192` | Maximum output tokens generated per page. |
-| `text_in_pic` | bool | `False` | When `True`, treat embedded text within rendered images as part of the text content. |
+| `max_tokens` | int \| None | `None` | Maximum output tokens per page. Uses 8,192 for v1.2 or the model package default for 3.5. |
+| `text_in_pic` | bool | `False` | Include text inside pictures for v1.2. The 3.5 prompt already includes picture text. |
 | `enforce_eager` | bool | `False` | Disable vLLM compilation for compatibility with restricted environments. |
 | `min_crop_px` | int | `10` | Minimum dimension (pixels) for cropped image regions. |
 | `dataset_name` | str | `"pdf_dataset"` | Logical dataset label written to output rows. |
 | `file_name_field` | str | `"file_name"` | Manifest field naming a single PDF file. |
 | `file_names_field` | str | `"cc_pdf_file_names"` | Manifest field naming a list of PDF files (CC-MAIN layout). |
 | `url_field` | str | `"url"` | Manifest field for the source URL passthrough. |
-| `inference_server_endpoint` | str \| None | `None` | OpenAI-compatible endpoint. Set this to use the recommended HTTP stage instead of in-process inference. |
+| `inference_server_endpoint` | str \| None | `None` | OpenAI-compatible endpoint. Required for 3.5; omit for in-process v1.2 inference. |
 | `inference_server_model_name` | str \| None | `None` | Served model name; defaults to `model_path`. |
+| `inference_server_sampling_params` | dict | `{}` | Overrides for 3.5 generation settings. Set `max_tokens` separately. |
 | `inference_server_client_num_workers` | int | `4` | Fixed HTTP stage workers. Set to `4 * num_gpus` for production. |
 | `inference_server_request_timeout_s` | float | `300.0` | Per-page HTTP request timeout. |
 | `inference_server_max_retries` | int | `3` | Retries for transient HTTP failures. |
@@ -372,7 +425,7 @@ print(f"{output_tokens_per_second:.2f} output tokens/s")
 The HF backend records image-loading and page-count metrics, but it does not expose token, character, truncation, or retry metrics. The HTTP stage reports server-request time rather than in-process image-loading or vLLM-engine time.
 </Note>
 
-Use the quality signals alongside throughput. A high `num_output_length_truncated` value means outputs are reaching the configured `max_tokens` limit (8,192 by default) and warrants inspection of those pages; `num_empty_outputs` and `num_skipped_pages` identify model-output and image failures that raw pages-per-second figures can hide. HTTP request failures are not counted as partial successes: after retries are exhausted, the task raises.
+Use the quality signals alongside throughput. A high `num_output_length_truncated` value means outputs are reaching the configured `max_tokens` limit (8,192 by default for v1.2) and warrants inspection of those pages; `num_empty_outputs` and `num_skipped_pages` identify model-output and image failures that raw pages-per-second figures can hide. HTTP request failures are not counted as partial successes: after retries are exhausted, the task raises.
 
 ## Retry Behavior
 

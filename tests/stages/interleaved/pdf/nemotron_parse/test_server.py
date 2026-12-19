@@ -14,10 +14,22 @@
 
 """Tests for Nemotron-Parse inference-server configuration."""
 
+from pathlib import Path
+
 import pytest
+from jinja2 import Template, TemplateError
+from ray.runtime_env import RuntimeEnv
 
 from nemo_curator.core.serve import DynamoServerConfig, DynamoVLLMModelConfig, RayServeModelConfig
+from nemo_curator.core.serve.dynamo.vllm import dynamo_runtime_env, merge_model_runtime_envs
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.server import create_nemotron_parse_inference_server
+
+
+def test_default_server_keeps_legacy_model() -> None:
+    model = create_nemotron_parse_inference_server().models[0]
+    assert isinstance(model, DynamoVLLMModelConfig)
+    assert model.resolved_model_name == "nvidia/NVIDIA-Nemotron-Parse-v1.2"
+    assert "distributed_executor_backend" not in model.engine_kwargs
 
 
 def test_dynamo_server_has_pdf_defaults_and_overrides() -> None:
@@ -43,6 +55,74 @@ def test_dynamo_server_has_pdf_defaults_and_overrides() -> None:
     assert server.backend.request_plane == "tcp"
     assert server.backend.router.router_kwargs == {"trust_remote_code": True}
     assert server.backend.subprocess_env == {"DYN_TCP_REQUEST_TIMEOUT": "123"}
+
+
+@pytest.mark.parametrize("driver_torch", ["2.11.0+cu130", "2.11.0+cpu"])
+def test_parse35_local_model_and_worker_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver_torch: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("torch.__version__", driver_torch)
+    server = create_nemotron_parse_inference_server(
+        model_path=".",
+        model_name="nemotron-parse",
+        nemotron_parse_path=".",
+        engine_kwargs={"max_model_len": 8192},
+    )
+    model = server.models[0]
+    assert isinstance(model, DynamoVLLMModelConfig)
+    assert model.model_identifier == str(tmp_path)
+    assert model.resolved_model_name == "nemotron-parse"
+    assert model.engine_kwargs["distributed_executor_backend"] == "uni"
+    assert model.engine_kwargs["max_model_len"] == 8192
+    assert model.engine_kwargs["max_num_batched_tokens"] == 16384
+    assert model.dynamo_kwargs["enable_multimodal"] is True
+    assert isinstance(server.backend, DynamoServerConfig)
+    assert server.backend.router.router_kwargs == {
+        "dyn_chat_processor": "dynamo",
+        "model_name": model.resolved_model_name,
+        "model_path": str(tmp_path),
+    }
+    for env in (dynamo_runtime_env(model), merge_model_runtime_envs([model])):
+        uv = RuntimeEnv.deserialize(RuntimeEnv(**env).serialize())["uv"]
+        assert str(tmp_path) in uv["packages"]
+        assert any(pkg.startswith("ai-dynamo[vllm]") for pkg in uv["packages"])
+        options = uv["uv_pip_install_options"]
+        assert "--override" in options
+        assert "https://flashinfer.ai/whl" in options
+        assert ("--reinstall-package" in options) == driver_torch.endswith("+cpu")
+
+
+def test_parse35_hub_id_is_not_a_frontend_local_path(tmp_path: Path) -> None:
+    server = create_nemotron_parse_inference_server(nemotron_parse_path=str(tmp_path))
+    model = server.models[0]
+    assert model.model_identifier == model.resolved_model_name == "nvidia/Nemotron-3.5-Parse"
+    assert isinstance(server.backend, DynamoServerConfig)
+    router = server.backend.router.router_kwargs
+    assert router["model_name"] == model.resolved_model_name
+    assert "model_path" not in router
+
+
+@pytest.mark.parametrize("image_type", ["image", "image_url"])
+def test_parse35_template_places_image_before_unescaped_prompt(tmp_path: Path, image_type: str) -> None:
+    model = create_nemotron_parse_inference_server(nemotron_parse_path=str(tmp_path)).models[0]
+    assert isinstance(model, DynamoVLLMModelConfig)
+    template = Template(Path(model.dynamo_kwargs["custom_jinja_template"]).read_text())
+    content = [{"type": "text", "text": "extract <table>\n"}, {"type": image_type, image_type: "page.png"}]
+    assert template.render(messages=[{"content": content}]) == "<pad>\nextract <table>\n"
+
+    def raise_exception(message: str) -> None:
+        raise TemplateError(message)
+
+    with pytest.raises(TemplateError, match="requires content arrays"):
+        template.render(messages=[{"content": "text only"}], raise_exception=raise_exception)
+
+
+def test_rejects_invalid_parse35_settings() -> None:
+    with pytest.raises(ValueError, match="requires the dynamo backend"):
+        create_nemotron_parse_inference_server(backend="ray-serve", nemotron_parse_path="/models/parse35")
+    with pytest.raises(ValueError, match="nemotron_parse_path"):
+        create_nemotron_parse_inference_server(nemotron_parse_path="")
 
 
 def test_ray_serve_server_uses_driver_attention_backend(monkeypatch: pytest.MonkeyPatch) -> None:

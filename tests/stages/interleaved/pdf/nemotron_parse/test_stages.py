@@ -204,9 +204,15 @@ class TestPDFPreprocessStage:
 
         doc = pdfium.PdfDocument.new()
         doc.new_page(width=100, height=100)
-        pdf_bytes = doc.save()
+        pdf_bytes = io.BytesIO()
+        doc.save(pdf_bytes)
         doc.close()
-        return bytes(pdf_bytes)
+        return pdf_bytes.getvalue()
+
+    def test_raster_box_preserves_aspect_ratio(self) -> None:
+        stage = PDFPreprocessStage(raster_max_size=(64, 128))
+        (page,) = stage._render_with_timeout(self._make_minimal_pdf(), "square.pdf")
+        assert page.size == (64, 64)
 
     def test_pdf_dir_mode(self, tmp_path: Path):
         pdf_dir = tmp_path / "pdfs"
@@ -611,6 +617,117 @@ class TestNemotronParseInferenceStageMetrics:
 
 
 class TestNemotronParseHTTPClientStage:
+    def test_parse35_requires_serving(self) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+        with pytest.raises(ValueError, match="inference_server_endpoint"):
+            NemotronParsePDFReader(manifest_path="manifest.jsonl", parse_version="3.5")
+
+    def test_parse35_dependency_is_optional_for_legacy_reader(self) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+        with patch.dict("sys.modules", {"nemotron_parse.inference": None}):
+            NemotronParsePDFReader(manifest_path="manifest.jsonl", inference_server_endpoint="http://localhost/v1")
+            with pytest.raises(ImportError, match="driver and all PDF workers"):
+                NemotronParsePDFReader(
+                    manifest_path="manifest.jsonl",
+                    parse_version="3.5",
+                    inference_server_endpoint="http://localhost/v1",
+                )
+
+    def test_rejects_ambiguous_sampling_overrides(self) -> None:
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+
+        with pytest.raises(ValueError, match=r"Sampling overrides require served Parse 3\.5"):
+            NemotronParsePDFReader(
+                manifest_path="manifest.jsonl", inference_server_sampling_params={"temperature": 0.0}
+            )
+        pytest.importorskip("nemotron_parse.inference")
+        with pytest.raises(ValueError, match="Set max_tokens directly"):
+            NemotronParsePDFReader(
+                manifest_path="manifest.jsonl",
+                parse_version="3.5",
+                inference_server_endpoint="http://localhost/v1",
+                inference_server_sampling_params={"max_tokens": 512},
+            )
+
+    def test_parse35_single_pass(self) -> None:
+        import pyarrow as pa
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import NemotronParseHTTPClientStage
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import image_to_bytes
+        from nemo_curator.tasks import InterleavedBatch
+
+        parser = pytest.importorskip("nemotron_parse.inference")
+        reader = NemotronParsePDFReader(
+            manifest_path="manifest.jsonl",
+            parse_version="3.5",
+            inference_server_endpoint="http://localhost:8000/v1",
+            inference_server_model_name="nemotron-parse",
+            inference_server_client_num_workers=16,
+            inference_batch_size=32,
+        )
+        _, _, client, decoder = reader.decompose()
+        assert isinstance(client, NemotronParseHTTPClientStage)
+        assert isinstance(decoder, NemotronParsePostprocessStage)
+        assert client.num_workers() == 16
+        image = Image.new("RGB", (200, 100), "blue")
+        png = image_to_bytes(image)
+        raw = (
+            "<x_0.00><y_0.00>Title<x_1.00><y_0.10><class_Text>"
+            "<x_0.25><y_0.20>Caption<x_0.75><y_0.60><class_Picture>"
+            "<x_0.00><y_0.60>Cell<x_1.00><y_1.00><class_Table>"
+        )
+        task = InterleavedBatch(
+            dataset_name="test",
+            data=pa.Table.from_pylist(
+                [
+                    {
+                        "sample_id": "doc",
+                        "pdf_name": "doc.pdf",
+                        "url": "doc",
+                        "position": index,
+                        "binary_content": png,
+                        "content_type": "image/png",
+                    }
+                    for index in range(3)
+                ]
+            ),
+        )
+        responses = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=raw), finish_reason=reason)], usage=None
+            )
+            for reason in ("stop", "length", "repetition")
+        ]
+        with patch(
+            "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response",
+            new_callable=AsyncMock,
+            side_effect=responses,
+        ) as query:
+            inferred = client.process(task)
+        assert inferred is not None
+        assert query.await_count == 3
+        request = query.await_args_list[0].kwargs
+        assert request["model"] == "nemotron-parse"
+        assert request["messages"][0]["content"][0]["text"] == parser.PROMPT
+        config = request["generation_config"]
+        assert (config.max_tokens, config.seed, config.temperature, config.top_p) == (8744, 0, 0.2, 1.0)
+        assert config.extra_kwargs["extra_body"] == {
+            "top_k": 50,
+            "repetition_penalty": 1.05,
+            "skip_special_tokens": False,
+        }
+        result = decoder.process(inferred)
+        assert result is not None
+        header, title, picture, table = result.to_pyarrow().to_pylist()
+        assert json.loads(header["text_content"])["num_pages"] == 3
+        assert title["text_content"] == "Title"
+        assert Image.open(io.BytesIO(picture["binary_content"])).size == (100, 40)
+        assert table["content_type"] == "text/html"
+        assert [row["page_number"] for row in (title, picture, table)] == [0, 0, 0]
+
     def test_rejects_non_positive_inference_batch_size(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
             NemotronParseHTTPClientStage,

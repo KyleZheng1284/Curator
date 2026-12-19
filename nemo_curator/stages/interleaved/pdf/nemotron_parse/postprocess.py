@@ -92,6 +92,7 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
                     proc_size,
                     reorder_floaters=reorder,
                     min_crop_px=self.min_crop_px,
+                    parse35=task._metadata.get("parse_version") == "3.5",
                 )
             )
 

@@ -22,8 +22,8 @@ import contextlib
 import importlib.metadata
 import io
 import time
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
 import pyarrow as pa
 import torch
@@ -38,6 +38,8 @@ from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
 DEFAULT_MODEL_PATH = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
+ParseVersion = Literal["1.x", "3.5"]
+PARSE35_INSTALL_HINT = "Install the Nemotron Parse 3.5 model repository on the driver and all PDF workers."
 PROMPT_BASE = "</s><s><predict_bbox><predict_classes><output_markdown>"
 DEFAULT_MAX_TOKENS = 8192
 _RECOMMENDED_HTTP_CONCURRENCY = 32
@@ -61,7 +63,10 @@ def _nemotron_parse_sampling_params(max_tokens: int) -> dict[str, Any]:
 
 
 def _nemotron_parse_server_generation_config(max_tokens: int) -> GenerationConfig:
-    sampling_params = _nemotron_parse_sampling_params(max_tokens)
+    return _server_generation_config(_nemotron_parse_sampling_params(max_tokens))
+
+
+def _server_generation_config(sampling_params: dict[str, Any]) -> GenerationConfig:
     config_params = {key: value for key, value in sampling_params.items() if key in _OPENAI_GENERATION_CONFIG_FIELDS}
     extra_body = {key: value for key, value in sampling_params.items() if key not in config_params}
     return GenerationConfig(**config_params, extra_kwargs={"extra_body": extra_body})
@@ -423,6 +428,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     ``proc_size`` must match the served model's image processor.
     A page request that still fails after client retries raises the whole task,
     matching in-process inference and preventing partial document output.
+    With ``parse_version="3.5"``, the model package supplies the single-pass
+    prompt and sampling defaults. Incomplete generations are not decoded.
     """
 
     endpoint: str
@@ -434,14 +441,14 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     max_retries: int = 3
     retry_base_delay_s: float = 1.0
     inference_batch_size: int = 4
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_tokens: int | None = None
     proc_size: tuple[int, int] = (2048, 1664)
+    parse_version: ParseVersion = field(default="1.x", kw_only=True)
+    sampling_params: dict[str, Any] = field(default_factory=dict, kw_only=True)
     name: str = "nemotron_parse_inference"
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
     def __post_init__(self) -> None:
-        if self.task_prompt is None:
-            self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
         self.max_retries = max(0, int(self.max_retries))
         self.inference_batch_size = int(self.inference_batch_size)
         if self.inference_batch_size < 1:
@@ -453,7 +460,41 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 "start with 32 concurrent requests per HTTP worker and tune on the target hardware and corpus",
                 self.inference_batch_size,
             )
+        if self.parse_version == "3.5":
+            self._generation_config = self._parse35_config()
+            return
+        if self.parse_version != "1.x" or self.sampling_params:
+            msg = "Use parse_version='1.x' or '3.5'; sampling overrides require served Parse 3.5"
+            raise ValueError(msg)
+        if self.task_prompt is None:
+            self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
+        if self.max_tokens is None:
+            self.max_tokens = DEFAULT_MAX_TOKENS
         self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens)
+
+    def _parse35_config(self) -> GenerationConfig:
+        try:
+            from nemotron_parse.inference import PROMPT, GenerationSettings
+        except ImportError as exc:
+            raise ImportError(PARSE35_INSTALL_HINT) from exc
+
+        if self.task_prompt not in (None, PROMPT):
+            msg = "Parse 3.5 uses the model package's full-page prompt"
+            raise ValueError(msg)
+        self.task_prompt = PROMPT
+        overrides = self.sampling_params.copy()
+        detection = overrides.pop("repetition_detection", None)
+        if "max_tokens" in overrides:
+            msg = "Set max_tokens directly, not in sampling_params"
+            raise ValueError(msg)
+        if self.max_tokens is not None:
+            overrides["max_tokens"] = self.max_tokens
+        settings = GenerationSettings(**overrides)
+        self.max_tokens = settings.max_tokens
+        sampling = {**asdict(settings), "skip_special_tokens": False}
+        if detection is not None:
+            sampling["repetition_detection"] = detection
+        return _server_generation_config(sampling)
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -567,6 +608,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             )
         )
 
+        if self.parse_version == "3.5":
+            for result in results:
+                if result.finish_reason not in (None, "stop", "eos"):
+                    result.text = ""
         result_iter = iter(result.text for result in results)
         task_df["text_content"] = [next(result_iter) if is_valid else "" for is_valid in valid_mask]
 
@@ -574,6 +619,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         metadata["proc_size"] = list(self.proc_size)
         metadata["model_path"] = self.model_path or self.model_name
         metadata["inference_server_endpoint"] = self.endpoint
+        if self.parse_version == "3.5":
+            metadata["parse_version"] = self.parse_version
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,

@@ -28,6 +28,7 @@ from loguru import logger
 
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
+    DEFAULT_RASTER_MAX_SIZE,
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
@@ -72,6 +73,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         Resolution for PDF page rendering.
     max_pages
         Maximum number of pages to render per PDF.
+    raster_max_size
+        Maximum rendered width and height in pixels, preserving aspect ratio.
     """
 
     zip_base_dir: str | None = None
@@ -79,8 +82,16 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     jsonl_base_dir: str | None = None
     dpi: int = 300
     max_pages: int = 50
+    raster_max_size: tuple[int, int] = field(default=DEFAULT_RASTER_MAX_SIZE, kw_only=True)
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
+
+    def __post_init__(self) -> None:
+        if len(self.raster_max_size) != len(DEFAULT_RASTER_MAX_SIZE) or any(
+            type(n) is not int or n <= 0 for n in self.raster_max_size
+        ):
+            msg = "raster_max_size must specify a positive integer width and height"
+            raise ValueError(msg)
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -157,13 +168,14 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         """
         dpi = self.dpi
         max_pages = self.max_pages
+        max_size = self.raster_max_size
 
         ctx = multiprocessing.get_context("fork")
         result_q: multiprocessing.Queue = ctx.Queue()
 
         def _worker() -> None:
             try:
-                pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages)
+                pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages, max_size=max_size)
                 result_q.put(pages)
             except Exception:  # noqa: BLE001
                 result_q.put([])

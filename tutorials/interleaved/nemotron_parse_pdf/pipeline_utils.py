@@ -22,6 +22,7 @@ from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import DEFAULT_MAX_TOKENS
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import DEFAULT_RASTER_MAX_SIZE
 
 
 def create_nemotron_parse_pdf_argparser() -> argparse.ArgumentParser:
@@ -103,6 +104,8 @@ def create_nemotron_parse_pdf_pipeline(
             pdf_dir=args.pdf_dir,
             jsonl_base_dir=args.jsonl_base_dir,
             model_path=args.model_path,
+            parse_version=getattr(args, "parse_version", "1.x"),
+            raster_max_size=tuple(getattr(args, "raster_max_size", None) or DEFAULT_RASTER_MAX_SIZE),
             backend=inprocess_backend,
             pdfs_per_task=args.pdfs_per_task,
             max_pdfs=args.max_pdfs,

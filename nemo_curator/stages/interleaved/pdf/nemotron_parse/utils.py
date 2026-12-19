@@ -33,6 +33,7 @@ from PIL import Image
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
+DEFAULT_RASTER_MAX_SIZE = (1664, 2048)
 _CV2_INSTALL_HINT = (
     "opencv-python-headless is required for Nemotron-Parse PDF processing. Install with: pip install nemo_curator[cv2]"
 )
@@ -108,7 +109,7 @@ def render_pdf_pages(
     pdf_bytes: bytes,
     dpi: int = 300,
     max_pages: int = DEFAULT_MAX_PAGES,
-    max_size: tuple[int, int] | None = (1664, 2048),
+    max_size: tuple[int, int] | None = DEFAULT_RASTER_MAX_SIZE,
 ) -> list[Image.Image]:
     """Render PDF pages to PIL images using pypdfium2.
 
@@ -353,6 +354,8 @@ def build_interleaved_rows(  # noqa: PLR0913
     proc_size: tuple[int, int] = (2048, 1664),
     reorder_floaters: bool = True,
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
+    *,
+    parse35: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -366,6 +369,7 @@ def build_interleaved_rows(  # noqa: PLR0913
         reorder_floaters: If True, re-insert Pictures/Captions in reading order
             (needed for v1.1).  If False, preserve raw model output order (v1.2+).
         min_crop_px: Minimum pixel dimension for image crops.
+        parse35: Decode blocks in the rendered image's coordinate frame.
     """
     rows: list[dict[str, Any]] = [
         {
@@ -385,10 +389,18 @@ def build_interleaved_rows(  # noqa: PLR0913
 
     position = 0
     for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
-        canvas = build_canvas(page_img, proc_size)
-        elements = parse_nemotron_output(raw_output)
+        if parse35:
+            if not raw_output.strip():
+                continue
+            from nemotron_parse.postprocessing import postprocess_document
 
-        if reorder_floaters:
+            elements = postprocess_document(raw_output, image_size=page_img.size)["blocks"]
+            canvas, crop_size = page_img, (page_img.height, page_img.width)
+        else:
+            elements = parse_nemotron_output(raw_output)
+            canvas, crop_size = build_canvas(page_img, proc_size), proc_size
+
+        if reorder_floaters and not parse35:
             anchored = [e for e in elements if e["class"] not in ("Picture", "Caption")]
             floaters = [e for e in elements if e["class"] in ("Picture", "Caption")]
             ordered = interleave_floaters(anchored, floaters)
@@ -399,19 +411,20 @@ def build_interleaved_rows(  # noqa: PLR0913
             cls = elem["class"]
             bbox = elem.get("bbox")
             source_ref = json.dumps({"page": page_num, "bbox": bbox})
+            text = elem["content"] if parse35 else elem.get("text")
 
             if cls == "Picture":
                 modality, content_type = "image", "image/png"
-                cropped = crop_to_bbox(canvas, bbox, proc_size, min_crop_px)
+                cropped = crop_to_bbox(canvas, bbox, crop_size, min_crop_px)
                 if cropped is None:
                     continue
-                binary, text = image_to_bytes(cropped), elem.get("text")
+                binary = image_to_bytes(cropped)
             elif cls == "Table":
-                modality, content_type = "table", "text/markdown"
-                binary, text = None, elem["text"]
+                modality, content_type = "table", "text/html" if parse35 else "text/markdown"
+                binary = None
             else:
                 modality, content_type = "text", "text/markdown"
-                binary, text = None, elem["text"]
+                binary = None
 
             rows.append(
                 {

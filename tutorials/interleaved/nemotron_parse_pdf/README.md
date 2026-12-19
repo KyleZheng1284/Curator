@@ -1,6 +1,6 @@
 # PDF Extraction Pipeline using Nemotron-Parse
 
-Convert PDFs into structured, interleaved parquet — text blocks, tables, images, and captions in reading order — using **Nemotron-Parse v1.2**.
+Convert PDFs into structured, interleaved parquet — text blocks, tables, images, and captions in reading order — using **Nemotron-Parse v1.2** by default. For a served 3.5 model, see [Single-pass parsing with Nemotron-Parse 3.5](#single-pass-parsing-with-nemotron-parse-35).
 
 We recommend using NeMo Curator's Dynamo-backed
 `InferenceServer` with the HTTP client stage instead of loading vLLM inside the
@@ -8,7 +8,7 @@ pipeline stage. Internal comparisons found this to be the better default
 because the serving layer can batch requests across pipeline tasks and keep
 model replicas fed while PDF rendering and postprocessing scale independently.
 
-We tested the tutorial on 8 H100 GPUs with request concurrency values of 32 and
+We tested v1.2 on 8 H100 GPUs with request concurrency values of 32 and
 64. Use this starting configuration:
 
 - One inference-server replica per GPU.
@@ -72,8 +72,7 @@ and stops Dynamo. No separately managed server process is required. It fixes
 the HTTP stage pool at `4 * num_gpus` workers. Use `CUDA_VISIBLE_DEVICES` or
 your Ray cluster resources to control which GPUs are used.
 
-`main.py` always starts Dynamo with vLLM and does not expose a `--backend`
-option.
+`main.py` starts Dynamo with vLLM unless you supply `--inference-server-endpoint`.
 
 **Alternative — Run inference in process:**
 
@@ -101,6 +100,29 @@ The entry point uses `create_nemotron_parse_inference_server`, which keeps the
 Nemotron-Parse vLLM, Dynamo, and runtime-environment settings shared with the
 benchmark. See the [Inference Server guide](https://docs.nvidia.com/nemo/curator/latest/curate-text/synthetic/inference-server)
 for details about the underlying configuration objects.
+
+## Single-pass parsing with Nemotron-Parse 3.5
+
+After step 1, use this command instead of starting Dynamo if you
+already have an OpenAI-compatible 3.5 endpoint. Install the official
+`nemotron_parse` package from the matching local 3.5 checkpoint on the driver
+and all PDF workers. Replace `localhost` with a host reachable from every
+worker and match `--inference-server-model-name` to the served name.
+
+```bash
+python tutorials/interleaved/nemotron_parse_pdf/main.py \
+    --manifest manifest.jsonl --pdf-dir /path/to/pdfs --output-dir /path/to/output \
+    --parse-version 3.5 --inference-server-endpoint http://localhost:8000/v1 \
+    --inference-server-model-name nemotron-parse --inference-server-client-num-workers 4 \
+    --inference-batch-size 32 --dpi 200 --raster-max-size 1024 1024 --max-pages 50
+```
+
+The example processes the first 50 pages per PDF. Increase `--max-pages` if
+needed. Each of the four HTTP workers can send up to 32 concurrent requests.
+
+For Curator-managed Dynamo, replace `--inference-server-endpoint http://localhost:8000/v1`
+with `--nemotron-parse-path /path/to/checkpoint --model-path /path/to/checkpoint`.
+Use the complete 3.5 model repository, including weights, accessible on all serving nodes.
 
 ## Input formats
 
