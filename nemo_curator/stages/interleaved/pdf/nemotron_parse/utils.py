@@ -394,7 +394,7 @@ def build_interleaved_rows(  # noqa: PLR0913
                 continue
             from nemotron_parse.postprocessing import postprocess_document
 
-            elements = postprocess_document(raw_output, image_size=page_img.size)["blocks"]
+            elements = postprocess_document(raw_output)["blocks"]
             canvas, crop_size = page_img, (page_img.height, page_img.width)
         else:
             elements = parse_nemotron_output(raw_output)
@@ -409,9 +409,11 @@ def build_interleaved_rows(  # noqa: PLR0913
 
         for elem in ordered:
             cls = elem["class"]
+            text = elem["content"] if parse35 else elem.get("text")
+            if parse35 and not text and cls != "Picture":
+                continue
             bbox = elem.get("bbox")
             source_ref = json.dumps({"page": page_num, "bbox": bbox})
-            text = elem["content"] if parse35 else elem.get("text")
 
             if cls == "Picture":
                 modality, content_type = "image", "image/png"

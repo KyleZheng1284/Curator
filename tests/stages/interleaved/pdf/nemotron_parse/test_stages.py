@@ -676,6 +676,7 @@ class TestNemotronParseHTTPClientStage:
         png = image_to_bytes(image)
         raw = (
             "<x_0.00><y_0.00>Title<x_1.00><y_0.10><class_Text>"
+            "<x_0.00><y_0.10><x_1.00><y_0.20><class_Text>"
             "<x_0.25><y_0.20>Caption<x_0.75><y_0.60><class_Picture>"
             "<x_0.00><y_0.60>Cell<x_1.00><y_1.00><class_Table>"
         )
