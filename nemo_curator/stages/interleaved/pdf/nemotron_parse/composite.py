@@ -85,6 +85,10 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_client_num_workers
         Fixed number of concurrent HTTP client stage workers. Use four times
         the number of inference GPUs.
+    inference_server_concurrent_tasks
+        Maximum simultaneous tasks per HTTP client worker with the Ray Data
+        executor. All of a worker's tasks share its ``inference_batch_size``
+        requests, so a worker can start the next task while one finishes.
     inference_server_sampling_params
         Request fields that override the Nemotron-Parse defaults sent to the
         inference server.
@@ -120,6 +124,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_endpoint: str | None = None
     inference_server_model_name: str = DEFAULT_MODEL_NAME
     inference_server_client_num_workers: int = 4
+    inference_server_concurrent_tasks: int = 1
     inference_server_request_timeout_s: float = 300.0
     inference_server_max_retries: int = 3
     inference_server_sampling_params: dict[str, Any] = field(default_factory=dict)
@@ -167,6 +172,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             max_tokens=self.max_tokens,
             sampling_params=self.inference_server_sampling_params,
             recover_partial_pages=self.recover_partial_pages,
+            concurrent_tasks=self.inference_server_concurrent_tasks,
         ).with_(num_workers=self.inference_server_client_num_workers)
         self._postprocessor = NemotronParsePostprocessStage(
             min_crop_px=self.min_crop_px,

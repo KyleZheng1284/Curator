@@ -325,6 +325,7 @@ class TestNemotronParsePDFReader:
             pdf_dir="/pdfs",
             inference_server_endpoint="http://localhost:8000/v1",
             inference_server_client_num_workers=8,
+            inference_server_concurrent_tasks=4,
             max_page_size=(1024, 1024),
             track_pages=True,
             verify_blank_pages=True,
@@ -338,6 +339,7 @@ class TestNemotronParsePDFReader:
         assert inference.recover_partial_pages
         assert inference.endpoint == "http://localhost:8000/v1"
         assert inference.num_workers() == 8
+        assert inference.ray_stage_spec() == {"is_actor_stage": True, "actor_concurrency": 4}
 
     def test_requires_an_endpoint(self) -> None:
         with pytest.raises(ValueError, match="inference_server_endpoint"):
@@ -367,6 +369,11 @@ class TestNemotronParseHTTPClientStage:
     def test_rejects_non_positive_inference_batch_size(self) -> None:
         with pytest.raises(ValueError, match="inference_batch_size must be at least 1"):
             NemotronParseHTTPClientStage(endpoint="http://localhost:8000/v1", inference_batch_size=0)
+
+    @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+    def test_rejects_invalid_concurrent_tasks(self, limit: object) -> None:
+        with pytest.raises(ValueError, match="concurrent_tasks must be a positive integer"):
+            NemotronParseHTTPClientStage(endpoint="http://localhost:8000/v1", concurrent_tasks=limit)
 
     def test_process_records_usage_and_drops_incomplete_pages(self) -> None:
         pages = [
