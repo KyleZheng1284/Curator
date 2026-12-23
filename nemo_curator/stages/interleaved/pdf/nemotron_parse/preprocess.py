@@ -22,6 +22,7 @@ import os
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from itertools import repeat
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -31,6 +32,7 @@ from loguru import logger
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     DEFAULT_MAX_PAGE_SIZE,
+    DEFAULT_MAX_PAGES,
     _render_page,
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
 
 _VERIFIED_BLANK = '{"verified_blank":true}'
 _MAX_RENDER_ATTEMPTS = 3
+# All-placeholder batches must have the same column types as successful batches.
+_PAGE_SCHEMA = resolve_schema(None, {"url": pa.string(), "pdf_name": pa.string()})
 
 
 def _receive(reader: Connection, timeout: float) -> bytes | None:
@@ -111,6 +115,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         An optional positive ``num_pages`` in the manifest supplies the count for unreadable PDFs.
     verify_blank_pages
         When tracking, mark white pages with an empty PDF text layer instead of emitting a PNG.
+    page_batch_size
+        When tracking, maximum pages held as Python objects before they are moved to Arrow.
     """
 
     zip_base_dir: str | None = None
@@ -121,12 +127,16 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     max_size: tuple[int, int] = DEFAULT_MAX_PAGE_SIZE
     track_pages: bool = False
     verify_blank_pages: bool = False
+    page_batch_size: int = DEFAULT_MAX_PAGES
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
 
     def __post_init__(self) -> None:
         if self.verify_blank_pages and not self.track_pages:
             msg = "verify_blank_pages requires track_pages"
+            raise ValueError(msg)
+        if self.page_batch_size < 1:
+            msg = "page_batch_size must be at least 1"
             raise ValueError(msg)
 
     def inputs(self) -> tuple[list[str], list[str]]:
@@ -283,9 +293,11 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         msg = "PDF renderer did not exit after termination"
                         raise RuntimeError(msg)
 
-    def _render_tracked(self, pdf_bytes: bytes | None, file_name: str, num_pages: int | None) -> list[bytes | None]:
+    def _render_tracked(
+        self, pdf_bytes: bytes | None, file_name: str, num_pages: int | None
+    ) -> Iterator[bytes | None]:
         """Keep completed PNGs and resume after a stalled or crashed page within one PDF deadline."""
-        pages: list[bytes | None] = []
+        delivered = 0
         # PNG encoding is inside the child. Bound stalls separately so a long PDF
         # that keeps delivering pages can use the remaining recovery budget.
         deadline = time.monotonic() + _MAX_RENDER_ATTEMPTS * self._RENDER_TIMEOUT_S
@@ -296,7 +308,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         for _ in range(_MAX_RENDER_ATTEMPTS):
             if not pdf_bytes or remaining() <= 0:
                 break
-            with self._render_stream(pdf_bytes, len(pages)) as reader:
+            with self._render_stream(pdf_bytes, delivered) as reader:
                 count = _receive(reader, remaining())
                 if not count:
                     break
@@ -305,20 +317,20 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                     logger.warning("Stale num_pages for {}: manifest={}, actual={}", file_name, num_pages, actual)
                 num_pages = actual
                 limit = min(actual, self.max_pages)
-                for position in range(len(pages), limit):
+                for position in range(delivered, limit):
                     payload = _receive(reader, remaining())
-                    pages.append(payload or None)
+                    delivered += 1
+                    yield payload or None
                     if payload is None:
                         logger.warning("PDF renderer stopped on {} page {}", file_name, position)
                         break
-                if len(pages) >= limit:
+                if delivered >= limit:
                     break
 
         if not num_pages:
             msg = f"Cannot determine page count for {file_name}; provide num_pages in the manifest"
             raise ValueError(msg)
-        pages.extend([None] * (min(num_pages, self.max_pages) - len(pages)))
-        return pages
+        yield from repeat(None, min(num_pages, self.max_pages) - delivered)
 
     def _page_contents(self, pdf_bytes: bytes | None, entry: dict) -> Iterator[dict[str, bytes | str | None]]:
         file_name = entry["file_name"]
@@ -349,6 +361,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
     def process(self, task: FileGroupTask) -> InterleavedBatch | None:
         rows: list[dict[str, Any]] = []
+        batches: list[pa.RecordBatch] = []
 
         parsed: list[dict] = [json.loads(e) for e in task.data]
 
@@ -380,8 +393,11 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         "pdf_name": file_name,
                     }
                 )
+                if self.track_pages and len(rows) == self.page_batch_size:
+                    batches.append(pa.RecordBatch.from_pylist(rows, schema=_PAGE_SCHEMA))
+                    rows.clear()
 
-        if not rows:
+        if not rows and not batches:
             return None
 
         if not self.track_pages:
@@ -391,11 +407,11 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 _metadata=task._metadata,
                 _stage_perf=task._stage_perf,
             )
-        # All-placeholder batches must have the same column types as successful batches.
-        schema = resolve_schema(None, {"url": pa.string(), "pdf_name": pa.string()})
+        if rows:
+            batches.append(pa.RecordBatch.from_pylist(rows, schema=_PAGE_SCHEMA))
         return InterleavedBatch(
             dataset_name=task.dataset_name,
-            data=pa.Table.from_pylist(rows, schema=schema),
+            data=pa.Table.from_batches(batches),
             _metadata={**task._metadata, "track_pages": True},
             _stage_perf=task._stage_perf,
         )

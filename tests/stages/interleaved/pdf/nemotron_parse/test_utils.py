@@ -21,6 +21,7 @@ import io
 import json
 import sys
 import zipfile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ import pytest
 from PIL import Image
 
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
+    _bitmap_to_rgb,
     build_interleaved_rows,
     crop_to_bbox,
     extract_pdf_from_jsonl,
@@ -41,7 +43,33 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
 )
 
 
+def test_bgr_rows_ignore_padding_and_own_pixels() -> None:
+    """The source buffer is no longer valid after PDFium closes the bitmap."""
+    buffer = bytearray([3, 2, 1, 99, 6, 5, 4, 99])
+    bitmap = SimpleNamespace(mode="BGR", width=1, height=2, buffer=buffer, stride=4)
+    image = _bitmap_to_rgb(bitmap)
+    buffer[:] = bytes(len(buffer))
+    assert image.mode == "RGB"
+    assert image.tobytes() == bytes([1, 2, 3, 4, 5, 6])
+
+
 class TestParseNemotronOutput:
+    def test_blocks_match_the_document_decoder(self):
+        parser = pytest.importorskip("nemotron_parse.postprocessing")
+        title = "<x_0.00><y_0.00>Heading<x_1.00><y_0.10><class_Title>"
+        raw = (
+            title * 2
+            + r"<x_0.00><y_0.10>\begin{tabular}{ll}A & B \\ 1 & 2\end{tabular}<x_1.00><y_0.50><class_Table>"
+            + "<x_0.00><y_0.50>Caption<x_1.00><y_0.80><class_Picture>"
+            + "<x_0.00><y_0.80>Body<x_1.00><y_1.00><class_Text>"
+        )
+        expected = parser.postprocess_document(raw)["blocks"]
+
+        assert parse_nemotron_output(raw) == [
+            {"class": b["class"], "text": b["content"], "bbox": b["bbox"]} for b in expected
+        ]
+        assert [b["class"] for b in expected] == ["Title", "Table", "Picture", "Text"]
+
     def test_keeps_pictures_and_drops_other_empty_blocks(self, parse_blocks: list[dict]):
         parse_blocks.extend(
             [

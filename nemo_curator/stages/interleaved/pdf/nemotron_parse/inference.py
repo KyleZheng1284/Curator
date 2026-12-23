@@ -22,7 +22,8 @@ import contextlib
 import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from typing import Any
+from itertools import islice
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pyarrow as pa
@@ -35,6 +36,9 @@ from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import _VERIFIED_BLANK
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 # The served name in the model card's `vllm serve` command.
 DEFAULT_MODEL_NAME = "nemotron-parse"
@@ -101,8 +105,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     """Call Nemotron-Parse 3.5 through an OpenAI-compatible HTTP endpoint.
 
     ``model_name`` is the served name used in requests.
-    ``inference_batch_size`` is the number of concurrent page requests per
-    worker; tune it on the target hardware and corpus.
+    ``inference_batch_size`` is the number of page requests each worker has in
+    progress within a task, including request preparation; tune it on the
+    target hardware and corpus.
     ``sampling_params`` overrides request fields, for example a server-specific
     field such as vLLM's ``repetition_detection``.
     A page request that still fails after client retries raises the whole task,
@@ -193,7 +198,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         )
 
     async def _query_pages(
-        self, images: list[tuple[bytes, str]], *, isolate_errors: bool = False
+        self, images: Iterable[tuple[bytes, str]], *, isolate_errors: bool = False
     ) -> list[_HTTPPageResult]:
         client = AsyncOpenAIClient(
             max_concurrent_requests=self.inference_batch_size,
@@ -203,19 +208,28 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             base_url=self.endpoint.rstrip("/"),
             timeout=self.request_timeout_s,
         )
+        # The client's semaphore is acquired after base64 encoding, so admit pages before reading their bytes.
+        remaining = enumerate(images)
+        pending: dict[asyncio.Task[_HTTPPageResult], int] = {}
+        results: dict[int, _HTTPPageResult] = {}
         try:
-            return list(
-                await asyncio.gather(
-                    *(
-                        self._query_page(client, image_bytes, content_type, isolate_errors=isolate_errors)
-                        for image_bytes, content_type in images
-                    )
-                )
-            )
+            while True:
+                for index, (image_bytes, content_type) in islice(remaining, self.inference_batch_size - len(pending)):
+                    request = self._query_page(client, image_bytes, content_type, isolate_errors=isolate_errors)
+                    pending[asyncio.create_task(request)] = index
+                if not pending:
+                    break
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for request in sorted(done, key=pending.__getitem__):
+                    results[pending.pop(request)] = request.result()
         finally:
+            for request in pending:
+                request.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
             if hasattr(client, "client"):
                 with contextlib.suppress(Exception):
                     await client.client.close()
+        return [results[index] for index in range(len(results))]
 
     def _build_metrics(
         self,
@@ -237,13 +251,13 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             "num_empty_outputs": float(sum(not result.text.strip() for result in results)),
         }
 
-    def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
-        task_df = task.to_pandas()
-        tracked = bool(task._metadata.get("track_pages"))
-        pages: list[_HTTPPageResult | None] = []
-        images: list[tuple[bytes, str]] = []
-
-        for row in task_df.to_dict("records"):
+    def _page_images(
+        self, task_df: pd.DataFrame, pages: list[_HTTPPageResult | None], *, tracked: bool
+    ) -> Iterator[tuple[bytes, str]]:
+        """Yield request images in row order; ``pages`` gets ``None`` for each yielded row."""
+        for i in range(len(task_df)):
+            # One row at a time, so only the admitted PNGs leave the Arrow-backed column.
+            row = task_df.iloc[i].to_dict()
             if tracked and (row.get("materialize_error") or row.get("source_ref") == _VERIFIED_BLANK):
                 pages.append(_HTTPPageResult(materialize_error=row.get("materialize_error")))
                 continue
@@ -256,20 +270,27 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 pages.append(_HTTPPageResult(materialize_error="missing_image" if tracked else None))
                 continue
             pages.append(None)
-            images.append((image_bytes, str(row.get("content_type") or "image/png")))
+            yield image_bytes, str(row.get("content_type") or "image/png")
 
-        if not images and not tracked:
-            return None
+    def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
+        task_df = task.to_pandas()
+        tracked = bool(task._metadata.get("track_pages"))
+        pages: list[_HTTPPageResult | None] = []
+        images: Iterable[tuple[bytes, str]] = self._page_images(task_df, pages, tracked=tracked)
+        if not tracked:
+            images = list(images)
+            if not images:
+                return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images, isolate_errors=tracked)) if images else []
+        results = asyncio.run(self._query_pages(images, isolate_errors=tracked))
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
                 results,
                 request_time_s=request_time_s,
                 num_input_pages=len(pages),
-                num_valid_pages=len(images),
+                num_valid_pages=len(results),
             )
         )
 

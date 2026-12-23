@@ -147,7 +147,7 @@ Validation raises an error for a missing, duplicated, or renumbered document. It
 | `inference_server_endpoint` | str \| None | `None` | OpenAI-compatible endpoint that serves Nemotron-Parse 3.5. Required. |
 | `inference_server_model_name` | str | `"nemotron-parse"` | Served model name used in requests. |
 | `inference_server_client_num_workers` | int | `4` | Fixed HTTP stage workers. Set to `4 * num_gpus`. |
-| `inference_batch_size` | int | `64` | Concurrent page requests per HTTP worker. |
+| `inference_batch_size` | int | `64` | Page requests each HTTP worker has in progress within a task, including request preparation and base64 encoding. It does not split PDFs across tasks. |
 | `inference_server_request_timeout_s` | float | `300.0` | Per-page HTTP request timeout. |
 | `inference_server_max_retries` | int | `3` | Retries for transient HTTP failures. |
 | `inference_server_sampling_params` | dict | `{}` | Request fields that override the model card defaults, for example a server-specific field. |
