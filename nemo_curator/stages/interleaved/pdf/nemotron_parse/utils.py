@@ -24,8 +24,9 @@ import contextlib
 import io
 import json
 import os
+import re
 import zipfile
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from PIL import Image
@@ -42,6 +43,7 @@ _PARSE35_INSTALL_HINT = (
     "From a source checkout: uv sync --extra nemotron_parse. Otherwise see "
     "https://docs.nvidia.com/nemo/curator/latest/curate-text/load-data/nemotron-parse-pdf"
 )
+_BODY_CLASSES = {"Text", "List-item", "Code", "Formula", "Table"}
 
 
 def _render_scale_to_fit(page: Any, base_scale: float, max_wh: tuple[int, int] | None) -> float:  # noqa: ANN401
@@ -175,7 +177,7 @@ def parse_nemotron_output(raw_text: str) -> list[dict[str, Any]]:
     return [
         {"class": b["class"], "text": b["content"], "bbox": b["bbox"]}
         for b in blocks
-        if b["content"] or b["class"] == "Picture"
+        if (b["content"] or "").strip() or b["class"] == "Picture"
     ]
 
 
@@ -203,6 +205,8 @@ def build_interleaved_rows(  # noqa: PLR0913
     page_images: list[Image.Image],
     page_outputs: list[str],
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
+    *,
+    first_page: int = 0,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -213,6 +217,7 @@ def build_interleaved_rows(  # noqa: PLR0913
         page_images: Rendered page images.
         page_outputs: Raw Nemotron-Parse output per page.
         min_crop_px: Minimum pixel dimension for image crops.
+        first_page: Physical index of the first supplied page in the PDF.
     """
     rows: list[dict[str, Any]] = [
         {
@@ -231,7 +236,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     ]
 
     position = 0
-    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
+    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True), start=first_page):
         for elem in parse_nemotron_output(raw_output):
             cls = elem["class"]
             bbox = elem["bbox"]
@@ -268,6 +273,47 @@ def build_interleaved_rows(  # noqa: PLR0913
             position += 1
 
     return rows
+
+
+def recover_complete_blocks(raw: str, reason: Literal["length", "repetition"]) -> str:
+    """Return the intact body blocks of a stopped generation, or an empty string if recovery is unsafe."""
+    from nemotron_parse.engine.text_cleanup import BLOCK
+    from nemotron_parse.postprocessing import PostprocessOptions, postprocess_document
+
+    if reason == "repetition":
+        # A remote server need not expose its tokenizer. Require a literal
+        # repeated suffix before trusting any prefix of a repetition stop.
+        loop = re.match(r"(.+?)\1{2,}", raw[::-1], re.DOTALL)
+        if not loop or not re.search(r"[^\W_]", loop[1]):
+            return ""
+        raw = raw[: -loop.end()]
+
+    complete = [match[0] for match in BLOCK.finditer(raw) if match[6] in _BODY_CLASSES]
+    if not complete:
+        return ""
+    candidate = "".join(complete)
+    try:
+        # Default deduplication would hide a loop of identical complete blocks.
+        document = postprocess_document(candidate, options=PostprocessOptions(deduplicate=False))
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return ""
+    if document["warnings"] or len(document["blocks"]) != len(complete):
+        return ""
+
+    seen = set()
+    for block in document["blocks"]:
+        x1, y1, x2, y2 = block["bbox"]
+        text = " ".join(re.sub(r"<[^>]*>", " ", block["content"]).split()).casefold()
+        if (
+            not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1)
+            or re.search(r"<(?:x|y|class)_", block["text"])
+            or not re.search(r"[^\W_]", text)
+            or text in seen
+            or re.search(r"(.{1,400}?)\1{3,}", text)
+        ):
+            return ""
+        seen.add(text)
+    return candidate
 
 
 # ---------------------------------------------------------------------------

@@ -88,6 +88,17 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_sampling_params
         Request fields that override the Nemotron-Parse defaults sent to the
         inference server.
+    track_pages
+        Keep every physical page and record each page's outcome in the
+        metadata row's ``page_outcomes``. A failed render or request becomes a
+        row with ``materialize_error`` instead of dropping the page or failing
+        the task, so write with ``on_materialize_error="warn"``.
+    verify_blank_pages
+        With ``track_pages``, skip inference for all-white pages whose PDF text
+        layer is empty and record them as ``empty``.
+    recover_partial_pages
+        With ``track_pages``, keep verified blocks from generations stopped by
+        the token limit or a repetition stop, recorded as ``partial``.
     """
 
     manifest_path: str | None = None
@@ -112,6 +123,9 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     inference_server_request_timeout_s: float = 300.0
     inference_server_max_retries: int = 3
     inference_server_sampling_params: dict[str, Any] = field(default_factory=dict)
+    track_pages: bool = False
+    verify_blank_pages: bool = False
+    recover_partial_pages: bool = False
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -120,6 +134,9 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             raise ValueError(msg)
         if self.inference_server_client_num_workers < 1:
             msg = "inference_server_client_num_workers must be at least 1"
+            raise ValueError(msg)
+        if (self.verify_blank_pages or self.recover_partial_pages) and not self.track_pages:
+            msg = "verify_blank_pages and recover_partial_pages require track_pages"
             raise ValueError(msg)
         self._partitioner = PDFPartitioningStage(
             manifest_path=self.manifest_path,
@@ -137,6 +154,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             dpi=self.dpi,
             max_pages=self.max_pages,
             max_size=self.max_page_size,
+            track_pages=self.track_pages,
+            verify_blank_pages=self.verify_blank_pages,
         )
         self._inference = NemotronParseHTTPClientStage(
             endpoint=self.inference_server_endpoint,
@@ -146,6 +165,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             inference_batch_size=self.inference_batch_size,
             max_tokens=self.max_tokens,
             sampling_params=self.inference_server_sampling_params,
+            recover_partial_pages=self.recover_partial_pages,
         ).with_(num_workers=self.inference_server_client_num_workers)
         self._postprocessor = NemotronParsePostprocessStage(
             min_crop_px=self.min_crop_px,
