@@ -141,6 +141,12 @@ counts = validate_page_outputs(expected_pages=expected_pages, output_paths=outpu
 
 Validation raises an error for a missing, duplicated, or renumbered document. It can pass with `failed` or `partial` pages, so check the returned counts by status.
 
+### Balance Tasks by Pages
+
+PDF lengths vary widely, so tasks of `pdfs_per_task` whole PDFs can differ greatly in work. With `track_pages=True`, set `pages_per_task` to pack consecutive page ranges, in manifest order, into tasks of at most that many pages. A long PDF is split across tasks, and a single merge actor publishes it as one sample with the same rows, positions, and `page_outcomes` as an unsplit PDF.
+
+Every manifest entry needs a positive `num_pages`. The reader selects the first `min(num_pages, max_pages)` pages from that count; pages past the end of a shorter PDF become `failed` rows. The merge actor holds incomplete PDFs in up to 512 MiB of Arrow buffers and stops the job if they need more. It does not support checkpoint resumption.
+
 ### Parameters
 
 | Parameter | Type | Default | Description |
@@ -159,6 +165,7 @@ Validation raises an error for a missing, duplicated, or renumbered document. It
 | `zip_base_dir` | str \| None | `None` | Root directory of CC-MAIN PDF zip hierarchy. |
 | `jsonl_base_dir` | str \| None | `None` | Root directory of JSONL-encoded PDF datasets. |
 | `pdfs_per_task` | int | `10` | Number of PDFs grouped into each task. |
+| `pages_per_task` | int \| None | `None` | Pack page ranges into tasks of at most this many pages and publish each PDF whole. Requires `track_pages` and `num_pages` in the manifest. See [Balance Tasks by Pages](#balance-tasks-by-pages). |
 | `max_pdfs` | int \| None | `None` | Hard cap on total PDFs processed (debug aid). |
 | `dpi` | int | `300` | Render DPI for PDF pages. |
 | `max_page_size` | tuple[int, int] | `(1664, 2048)` | `(width, height)` box each rendered page must fit in. |
