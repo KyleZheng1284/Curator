@@ -26,18 +26,17 @@ import json
 import os
 import re
 import zipfile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
-from PIL import Image
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
 # (width, height) of the largest page image the model card allows.
 DEFAULT_MAX_PAGE_SIZE = (1664, 2048)
-_CV2_INSTALL_HINT = (
-    "opencv-python-headless is required for Nemotron-Parse PDF processing. Install with: pip install nemo_curator[cv2]"
-)
 _PARSE35_INSTALL_HINT = (
     "Nemotron-Parse 3.5 output is decoded by the model's own package, which is not on PyPI. "
     "From a source checkout: uv sync --extra nemotron_parse. Otherwise see "
@@ -66,28 +65,6 @@ def _render_scale_to_fit(page: Any, base_scale: float, max_wh: tuple[int, int] |
     return min(base_scale, fit_scale)
 
 
-def _bitmap_to_rgb(bitmap: Any) -> Image.Image:  # noqa: ANN401
-    """Convert a pypdfium2 bitmap to an RGB PIL image using OpenCV."""
-    try:
-        import cv2
-    except ImportError as e:
-        raise ImportError(_CV2_INSTALL_HINT) from e
-
-    arr = bitmap.to_numpy().copy()
-    mode = bitmap.mode
-    if mode in {"BGRA", "BGRX"}:
-        cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA, dst=arr)
-        img = Image.fromarray(arr, "RGBA").convert("RGB")
-    elif mode == "BGR":
-        cv2.cvtColor(arr, cv2.COLOR_BGR2RGB, dst=arr)
-        img = Image.fromarray(arr, "RGB")
-    else:
-        img = Image.fromarray(arr)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-    return img
-
-
 def _render_page(doc: Any, page_num: int, base_scale: float, max_size: tuple[int, int] | None) -> Image.Image | None:  # noqa: ANN401
     """Render a single PDF page; returns None on any error."""
     page = None
@@ -96,11 +73,12 @@ def _render_page(doc: Any, page_num: int, base_scale: float, max_size: tuple[int
         page = doc[page_num]
         scale = _render_scale_to_fit(page, base_scale, max_size)
         bitmap = page.render(scale=scale)
-        return _bitmap_to_rgb(bitmap)
+        # PDFium renders BGR, which to_pil copies to RGB, so the image outlives the bitmap.
+        return bitmap.to_pil()
     except Exception as e:  # noqa: BLE001
-        # Log rather than swallow: a missing optional dependency (e.g. cv2) fails
-        # here for every page, and the callers treat an empty render as "no pages",
-        # so without this the whole pipeline silently produces zero output.
+        # Log rather than swallow: a systematic error fails here for every page, and
+        # the callers treat an empty render as "no pages", so without this the whole
+        # pipeline silently produces zero output.
         logger.warning(f"Failed to render page {page_num}: {type(e).__name__}: {e}")
         return None
     finally:
@@ -123,9 +101,9 @@ def render_pdf_pages(
     Follows the same pattern as NeMo-Retriever to avoid two pdfium pitfalls:
     1. Explicitly close each page/bitmap after use so the weakref finalizer
        never fires (avoids SIGABRT in _close_impl during GC).
-    2. Use ``bitmap.to_numpy().copy()`` + OpenCV for BGR->RGB conversion
-       instead of pdfium's ``rev_byteorder`` flag, which triggers a
-       non-thread-safe code path in CFX_AggDeviceDriver::GetDIBits().
+    2. Convert BGR to RGB after rendering instead of using pdfium's
+       ``rev_byteorder`` flag, which triggers a non-thread-safe code path in
+       CFX_AggDeviceDriver::GetDIBits().
 
     The render scale is capped per page via ``_render_scale_to_fit`` so that
     no rendered image exceeds ``max_size`` pixels (default: 1664x2048 =
@@ -169,16 +147,16 @@ def parse_nemotron_output(raw_text: str) -> list[dict[str, Any]]:
     ``bbox`` (``[x1, y1, x2, y2]`` normalized to the page image).
     """
     try:
-        from nemotron_parse.postprocessing import postprocess_document
+        from nemotron_parse.postprocessing import extract_classes_bboxes, postprocess_text
     except ImportError as e:
         raise ImportError(_PARSE35_INSTALL_HINT) from e
 
-    blocks = postprocess_document(raw_text)["blocks"]
-    return [
-        {"class": b["class"], "text": b["content"], "bbox": b["bbox"]}
-        for b in blocks
-        if (b["content"] or "").strip() or b["class"] == "Picture"
-    ]
+    # Same blocks as postprocess_document, without the full-page Markdown it also renders.
+    blocks = (
+        {"class": cls, "text": postprocess_text(body, cls, table_format="HTML"), "bbox": list(box)}
+        for cls, box, body in zip(*extract_classes_bboxes(raw_text), strict=True)
+    )
+    return [b for b in blocks if b["text"].strip() or b["class"] == "Picture"]
 
 
 def crop_to_bbox(image: Image.Image, bbox: list[float], min_crop_px: int = DEFAULT_MIN_CROP_PX) -> Image.Image | None:

@@ -156,6 +156,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             max_size=self.max_page_size,
             track_pages=self.track_pages,
             verify_blank_pages=self.verify_blank_pages,
+            page_batch_size=self.inference_batch_size,
         )
         self._inference = NemotronParseHTTPClientStage(
             endpoint=self.inference_server_endpoint,

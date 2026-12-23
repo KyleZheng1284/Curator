@@ -149,8 +149,7 @@ with OpenCV. Install it in the same environment as Curator when you use one of
 these features:
 
 - interleaved image decoding, `InterleavedBlurFilterStage`,
-  `InterleavedQRCodeFilterStage`, or `InterleavedCLIPScoreFilterStage`;
-- Nemotron-Parse PDF page rendering; or
+  `InterleavedQRCodeFilterStage`, or `InterleavedCLIPScoreFilterStage`; or
 - video target-resolution frame resizing or motion-vector filtering.
 
 For a PyPI installation, run:
@@ -173,9 +172,7 @@ the FFmpeg setup described above.
 
 Most OpenCV-gated features raise an `ImportError` that identifies the missing
 `opencv-python-headless` dependency and suggests installing
-`nemo_curator[cv2]`. Nemotron-Parse PDF processing instead logs a warning and
-skips the affected PDF when OpenCV is unavailable. To verify the active
-environment, run:
+`nemo_curator[cv2]`. To verify the active environment, run:
 
 ```bash
 python -c "import cv2; print(cv2.__version__)"

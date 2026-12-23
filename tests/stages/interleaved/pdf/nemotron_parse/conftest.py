@@ -28,7 +28,10 @@ def parse_blocks(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     """
     blocks: list[dict] = []
     decoder = types.ModuleType("nemotron_parse.postprocessing")
-    decoder.postprocess_document = lambda _raw: {"blocks": blocks}
+    decoder.extract_classes_bboxes = lambda _raw: tuple(
+        [block[key] for block in blocks] for key in ("class", "bbox", "content")
+    )
+    decoder.postprocess_text = lambda text, _cls, **_kwargs: text
     monkeypatch.setitem(sys.modules, "nemotron_parse", types.ModuleType("nemotron_parse"))
     monkeypatch.setitem(sys.modules, "nemotron_parse.postprocessing", decoder)
     return blocks

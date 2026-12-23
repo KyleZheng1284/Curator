@@ -15,7 +15,7 @@ separate stages, so they overlap and scale on CPU while the server keeps the GPU
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Curator.git
 cd Curator
-uv sync --extra interleaved_cpu --extra nemotron_parse --extra cv2
+uv sync --extra interleaved_cpu --extra nemotron_parse
 ```
 
 The `nemotron_parse` extra installs the model's own package, which decodes its output, from a pinned revision of the

@@ -21,6 +21,7 @@ import io
 import json
 import sys
 import zipfile
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -37,11 +38,44 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
     parse_nemotron_output,
+    render_pdf_pages,
     resolve_cc_pdf_zip_path,
 )
 
 
+def test_rendered_page_is_rgb_and_outlives_the_bitmap() -> None:
+    pdfium = pytest.importorskip("pypdfium2")
+    buffer = io.BytesIO()
+    with closing(pdfium.PdfDocument.new()) as doc, closing(doc.new_page(width=3, height=2)) as page:
+        red = pdfium.PdfObject(pdfium.raw.FPDFPageObj_CreateNewRect(0, 0, 3, 2))
+        assert pdfium.raw.FPDFPageObj_SetFillColor(red, 255, 0, 0, 255)
+        assert pdfium.raw.FPDFPath_SetDrawMode(red, pdfium.raw.FPDF_FILLMODE_WINDING, False)
+        page.insert_obj(red)
+        page.gen_content()
+        doc.save(buffer)
+
+    (image,) = render_pdf_pages(buffer.getvalue(), dpi=72)
+    assert (image.mode, image.size) == ("RGB", (3, 2))
+    assert image.tobytes() == bytes([255, 0, 0]) * 6
+
+
 class TestParseNemotronOutput:
+    def test_blocks_match_the_document_decoder(self):
+        parser = pytest.importorskip("nemotron_parse.postprocessing")
+        title = "<x_0.00><y_0.00>Heading<x_1.00><y_0.10><class_Title>"
+        raw = (
+            title * 2
+            + r"<x_0.00><y_0.10>\begin{tabular}{ll}A & B \\ 1 & 2\end{tabular}<x_1.00><y_0.50><class_Table>"
+            + "<x_0.00><y_0.50>Caption<x_1.00><y_0.80><class_Picture>"
+            + "<x_0.00><y_0.80>Body<x_1.00><y_1.00><class_Text>"
+        )
+        expected = parser.postprocess_document(raw)["blocks"]
+
+        assert parse_nemotron_output(raw) == [
+            {"class": b["class"], "text": b["content"], "bbox": b["bbox"]} for b in expected
+        ]
+        assert [b["class"] for b in expected] == ["Title", "Table", "Picture", "Text"]
+
     def test_keeps_pictures_and_drops_other_empty_blocks(self, parse_blocks: list[dict]):
         parse_blocks.extend(
             [
