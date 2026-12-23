@@ -17,12 +17,14 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import Nemotro
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.reassembly import PDFDocumentMergeStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.server import create_nemotron_parse_inference_server
 
 __all__ = [
     "NemotronParseHTTPClientStage",
     "NemotronParsePDFReader",
     "NemotronParsePostprocessStage",
+    "PDFDocumentMergeStage",
     "PDFPartitioningStage",
     "PDFPreprocessStage",
     "create_nemotron_parse_inference_server",

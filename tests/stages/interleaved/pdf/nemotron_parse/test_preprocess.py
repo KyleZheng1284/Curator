@@ -193,6 +193,30 @@ def test_stale_count_keeps_the_pages_of_the_actual_pdf(pdf_dir: str) -> None:
     assert batch.to_pyarrow()["position"].to_pylist() == [0, 1, 2, 3]
 
 
+def test_page_range_renders_only_its_pages(pdf_dir: str) -> None:
+    stage = PDFPreprocessStage(pdf_dir=pdf_dir, track_pages=True, verify_blank_pages=True)
+    batch = stage.process(_task(num_pages=4, page_start=1, page_stop=3, selected_pages=4))
+    assert batch is not None
+    rows = batch.to_pyarrow().to_pylist()
+    assert [row["position"] for row in rows] == [1, 2]
+    assert all(row["binary_content"] and row["materialize_error"] is None for row in rows)
+
+
+def test_page_range_fails_pages_past_a_shorter_pdf(pdf_dir: str) -> None:
+    """The partition comes from the manifest count, so every page of the range keeps a row."""
+    stage = PDFPreprocessStage(pdf_dir=pdf_dir, track_pages=True, max_pages=6)
+    batch = stage.process(_task(num_pages=6, page_start=2, page_stop=6, selected_pages=6))
+    assert batch is not None
+    rows = batch.to_pyarrow().to_pylist()
+    assert [row["position"] for row in rows] == [2, 3, 4, 5]
+    assert [row["materialize_error"] is None for row in rows] == [True, True, False, False]
+
+
+def test_page_range_requires_tracking(pdf_dir: str) -> None:
+    with pytest.raises(ValueError, match="track_pages"):
+        PDFPreprocessStage(pdf_dir=pdf_dir).process(_task(num_pages=4, page_start=0, page_stop=2, selected_pages=4))
+
+
 def test_blank_verification_requires_tracking() -> None:
     with pytest.raises(ValueError, match="track_pages"):
         PDFPreprocessStage(pdf_dir="/pdfs", verify_blank_pages=True)

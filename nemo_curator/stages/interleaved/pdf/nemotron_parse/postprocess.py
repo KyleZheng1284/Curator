@@ -68,8 +68,9 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
 
     def _tracked_rows(self, pages: pd.DataFrame) -> list[dict[str, Any]]:
         """Keep one physical outcome even when a page has no decoded elements."""
+        first = int(pages["position"].iloc[0])
         if (
-            pages["position"].tolist() != list(range(len(pages)))
+            pages["position"].tolist() != list(range(first, first + len(pages)))
             or not pages["pdf_name"].eq(pages["pdf_name"].iloc[0]).all()
         ):
             msg = "Tracked pages must be contiguous physical pages from a single PDF"
@@ -79,14 +80,15 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
         outcomes = []
         # Keep the PNG buffers in Arrow until the individual page needs decoding.
         images = pages["binary_content"].array
-        for number, page in enumerate(pages.drop(columns="binary_content").to_dict("records")):
+        for index, page in enumerate(pages.drop(columns="binary_content").to_dict("records")):
+            number = first + index
             error = page.get("materialize_error")
             partial = page.get("partial_reason")
             elements = []
             if page.get("source_ref") == _VERIFIED_BLANK and not error:
                 status, reason = "empty", "verified_blank"
             else:
-                png = images[number]
+                png = images[index]
                 if not error and page["text_content"] and isinstance(png, bytes) and png:
                     try:
                         with Image.open(io.BytesIO(png)) as image:

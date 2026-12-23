@@ -36,6 +36,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import Nemotro
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.reassembly import PDFDocumentMergeStage
 from nemo_curator.tasks import EmptyTask, FileGroupTask, InterleavedBatch
 
 if TYPE_CHECKING:
@@ -157,6 +158,39 @@ class TestPDFPartitioningStage:
         stage = PDFPartitioningStage(manifest_path=str(manifest), pdfs_per_task=5)
         tasks = stage.process(_empty_task())
         assert sum(len(t.data) for t in tasks) == 1
+
+    def test_pages_per_task_packs_consecutive_ranges(self, tmp_path: Path):
+        manifest = tmp_path / "manifest.jsonl"
+        counts = {"a.pdf": 5, "b.pdf": 2, "c.pdf": 4}
+        manifest.write_text("".join(json.dumps({"file_name": n, "num_pages": c}) + "\n" for n, c in counts.items()))
+
+        tasks = PDFPartitioningStage(manifest_path=str(manifest), pages_per_task=3, max_pages=4).process(_empty_task())
+
+        ranges = [
+            [(e["file_name"], e["page_start"], e["page_stop"], e["selected_pages"]) for e in map(json.loads, t.data)]
+            for t in tasks
+        ]
+        assert ranges == [
+            [("a.pdf", 0, 3, 4)],
+            [("a.pdf", 3, 4, 4), ("b.pdf", 0, 2, 2)],
+            [("c.pdf", 0, 3, 4)],
+            [("c.pdf", 3, 4, 4)],
+        ]
+        assert [t._metadata["partition_index"] for t in tasks] == [0, 1, 2, 3]
+        assert all(t._metadata["source_files"] == t.data for t in tasks)
+
+    @pytest.mark.parametrize("count", [None, 0, "3", 2.0])
+    def test_pages_per_task_requires_positive_counts(self, tmp_path: Path, count: object):
+        manifest = tmp_path / "manifest.jsonl"
+        entry = {"file_name": "a.pdf"} if count is None else {"file_name": "a.pdf", "num_pages": count}
+        manifest.write_text(json.dumps(entry) + "\n")
+
+        with pytest.raises(ValueError, match=r"num_pages for a\.pdf"):
+            PDFPartitioningStage(manifest_path=str(manifest), pages_per_task=3).process(_empty_task())
+
+    def test_pages_per_task_must_be_positive(self):
+        with pytest.raises(ValueError, match="pages_per_task"):
+            PDFPartitioningStage(manifest_path="manifest.jsonl", pages_per_task=0)
 
 
 def _has_pypdfium2() -> bool:
@@ -347,15 +381,33 @@ class TestNemotronParsePDFReader:
         with pytest.raises(ValueError, match="inference_server_endpoint"):
             NemotronParsePDFReader(manifest_path="manifest.jsonl", pdf_dir="/pdfs")
 
-    @pytest.mark.parametrize("flag", ["verify_blank_pages", "recover_partial_pages"])
-    def test_page_options_require_tracking(self, flag: str) -> None:
-        with pytest.raises(ValueError, match="require track_pages"):
+    @pytest.mark.parametrize(
+        ("flag", "value"), [("verify_blank_pages", True), ("recover_partial_pages", True), ("pages_per_task", 64)]
+    )
+    def test_page_options_require_tracking(self, flag: str, value: object) -> None:
+        with pytest.raises(ValueError, match=r"requires? track_pages"):
             NemotronParsePDFReader(
                 manifest_path="manifest.jsonl",
                 pdf_dir="/pdfs",
                 inference_server_endpoint="http://localhost:8000/v1",
-                **{flag: True},
+                **{flag: value},
             )
+
+    def test_pages_per_task_reassembles_each_pdf(self) -> None:
+        reader = NemotronParsePDFReader(
+            manifest_path="manifest.jsonl",
+            pdf_dir="/pdfs",
+            inference_server_endpoint="http://localhost:8000/v1",
+            max_pages=100,
+            track_pages=True,
+            pages_per_task=64,
+        )
+
+        partitioner, *_, merge = reader.decompose()
+
+        assert (partitioner.pages_per_task, partitioner.max_pages) == (64, 100)
+        assert isinstance(merge, PDFDocumentMergeStage)
+        assert merge.num_workers() == 1
 
 
 class TestNemotronParseHTTPClientStage:

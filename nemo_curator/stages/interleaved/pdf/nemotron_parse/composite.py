@@ -28,6 +28,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.reassembly import PDFDocumentMergeStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import DEFAULT_MAX_PAGE_SIZE
 from nemo_curator.tasks import EmptyTask, InterleavedBatch
 
@@ -43,6 +44,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     3. :class:`NemotronParseHTTPClientStage` — Nemotron-Parse 3.5 on an inference server
     4. :class:`NemotronParsePostprocessStage` — parse output, crop pictures
 
+    With ``pages_per_task``, a fifth :class:`PDFDocumentMergeStage` reassembles split PDFs.
+
     Parameters
     ----------
     manifest_path
@@ -55,6 +58,11 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         Root directory for JSONL-based PDF datasets (e.g. GitHub PDFs).
     pdfs_per_task
         Number of PDFs per processing task.
+    pages_per_task
+        With ``track_pages``, pack consecutive page ranges into tasks of at most
+        this many pages instead of using ``pdfs_per_task``. Every manifest entry
+        needs a positive ``num_pages``. One merge actor publishes each PDF as one
+        sample.
     max_pdfs
         Maximum PDFs to process (for testing).
     dpi
@@ -110,6 +118,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     pdf_dir: str | None = None
     jsonl_base_dir: str | None = None
     pdfs_per_task: int = 10
+    pages_per_task: int | None = None
     max_pdfs: int | None = None
     dpi: int = 300
     max_pages: int = 50
@@ -143,6 +152,9 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         if (self.verify_blank_pages or self.recover_partial_pages) and not self.track_pages:
             msg = "verify_blank_pages and recover_partial_pages require track_pages"
             raise ValueError(msg)
+        if self.pages_per_task is not None and not self.track_pages:
+            msg = "pages_per_task requires track_pages"
+            raise ValueError(msg)
         self._partitioner = PDFPartitioningStage(
             manifest_path=self.manifest_path,
             pdfs_per_task=self.pdfs_per_task,
@@ -151,6 +163,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             file_name_field=self.file_name_field,
             file_names_field=self.file_names_field,
             url_field=self.url_field,
+            pages_per_task=self.pages_per_task,
+            max_pages=self.max_pages,
         )
         self._preprocessor = PDFPreprocessStage(
             zip_base_dir=self.zip_base_dir,
@@ -185,4 +199,5 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         return self._postprocessor.outputs()
 
     def decompose(self) -> list[ProcessingStage]:
-        return [self._partitioner, self._preprocessor, self._inference, self._postprocessor]
+        stages = [self._partitioner, self._preprocessor, self._inference, self._postprocessor]
+        return stages if self.pages_per_task is None else [*stages, PDFDocumentMergeStage()]

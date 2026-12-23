@@ -22,7 +22,7 @@ import os
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from itertools import repeat
+from itertools import chain, islice, repeat
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -113,6 +113,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     track_pages
         Keep one row per physical page, with failures in ``materialize_error``.
         An optional positive ``num_pages`` in the manifest supplies the count for unreadable PDFs.
+        Required for entries with a ``page_start``/``page_stop`` range, which render only that range
+        and keep one row per page of it.
     verify_blank_pages
         When tracking, mark white pages with an empty PDF text layer instead of emitting a PNG.
     page_batch_size
@@ -251,7 +253,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         return pages
 
     @contextmanager
-    def _render_stream(self, pdf_bytes: bytes, start: int) -> Generator[Connection, None, None]:
+    def _render_stream(self, pdf_bytes: bytes, start: int, stop: int) -> Generator[Connection, None, None]:
         """Send the physical count before any risky render, then one result per position."""
         ctx = multiprocessing.get_context("fork")
         reader, writer = ctx.Pipe(duplex=False)
@@ -263,7 +265,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 with closing(pdfium.PdfDocument(pdf_bytes)) as doc:
                     count = len(doc)
                     writer.send_bytes(str(count).encode())
-                    for position in range(start, min(count, self.max_pages)):
+                    for position in range(start, min(count, stop)):
                         image = _render_page(doc, position, self.dpi / 72.0, self.max_size)
                         if image is None:
                             writer.send_bytes(b"")
@@ -294,10 +296,10 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         raise RuntimeError(msg)
 
     def _render_tracked(
-        self, pdf_bytes: bytes | None, file_name: str, num_pages: int | None
-    ) -> Iterator[bytes | None]:
-        """Keep completed PNGs and resume after a stalled or crashed page within one PDF deadline."""
-        delivered = 0
+        self, pdf_bytes: bytes | None, file_name: str, num_pages: int | None, pages: range
+    ) -> Generator[bytes | None, None, None]:
+        """Keep completed PNGs and resume after a stalled or crashed page within one deadline per range."""
+        delivered = pages.start
         # PNG encoding is inside the child. Bound stalls separately so a long PDF
         # that keeps delivering pages can use the remaining recovery budget.
         deadline = time.monotonic() + _MAX_RENDER_ATTEMPTS * self._RENDER_TIMEOUT_S
@@ -308,7 +310,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         for _ in range(_MAX_RENDER_ATTEMPTS):
             if not pdf_bytes or remaining() <= 0:
                 break
-            with self._render_stream(pdf_bytes, delivered) as reader:
+            with self._render_stream(pdf_bytes, delivered, pages.stop) as reader:
                 count = _receive(reader, remaining())
                 if not count:
                     break
@@ -316,7 +318,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 if num_pages is not None and actual != num_pages:
                     logger.warning("Stale num_pages for {}: manifest={}, actual={}", file_name, num_pages, actual)
                 num_pages = actual
-                limit = min(actual, self.max_pages)
+                limit = min(actual, pages.stop)
                 for position in range(delivered, limit):
                     payload = _receive(reader, remaining())
                     delivered += 1
@@ -330,24 +332,34 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         if not num_pages:
             msg = f"Cannot determine page count for {file_name}; provide num_pages in the manifest"
             raise ValueError(msg)
-        yield from repeat(None, min(num_pages, self.max_pages) - delivered)
+        yield from repeat(None, min(num_pages, pages.stop) - delivered)
 
-    def _page_contents(self, pdf_bytes: bytes | None, entry: dict) -> Iterator[dict[str, bytes | str | None]]:
+    def _page_contents(
+        self, pdf_bytes: bytes | None, entry: dict, pages: range
+    ) -> Iterator[dict[str, bytes | str | None]]:
         file_name = entry["file_name"]
+        ranged = "page_start" in entry
         if self.track_pages:
             num_pages = entry.get("num_pages")
             if num_pages is not None and (type(num_pages) is not int or num_pages <= 0):
                 msg = f"num_pages for {file_name} must be a positive integer"
                 raise ValueError(msg)
-            for payload in self._render_tracked(pdf_bytes, file_name, num_pages):
-                blank = payload == _VERIFIED_BLANK.encode()
-                yield {
-                    "binary_content": None if blank else payload,
-                    "source_ref": _VERIFIED_BLANK if blank else None,
-                    "materialize_error": "PDF page rendering failed" if payload is None else None,
-                }
+            rendered = self._render_tracked(pdf_bytes, file_name, num_pages, pages)
+            # The merge expects every partitioned page, even past the end of a shorter PDF.
+            payloads = islice(chain(rendered, repeat(None)), len(pages)) if ranged else rendered
+            with closing(rendered):
+                for payload in payloads:
+                    blank = payload == _VERIFIED_BLANK.encode()
+                    yield {
+                        "binary_content": None if blank else payload,
+                        "source_ref": _VERIFIED_BLANK if blank else None,
+                        "materialize_error": "PDF page rendering failed" if payload is None else None,
+                    }
             return
 
+        if ranged:
+            msg = "Page ranges from pages_per_task require track_pages"
+            raise ValueError(msg)
         if pdf_bytes is None:
             logger.warning(f"Could not read PDF: {file_name}")
             return
@@ -380,7 +392,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             else:
                 pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
 
-            for page_num, content in enumerate(self._page_contents(pdf_bytes, entry)):
+            pages = range(entry.get("page_start", 0), entry.get("page_stop", self.max_pages))
+            for page_num, content in enumerate(self._page_contents(pdf_bytes, entry, pages), start=pages.start):
                 rows.append(
                     {
                         "sample_id": sample_id,
