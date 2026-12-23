@@ -57,6 +57,12 @@ With your own endpoint, replace `--model-path` with
 Each HTTP client worker sends up to `--inference-batch-size` (64) page requests at a time. A page whose generation stops
 at the token limit or a repetition stop is usually the model repeating itself; it produces no rows.
 
+To account for every page instead, construct `NemotronParsePDFReader` in Python with `track_pages=True` and write with
+`on_materialize_error="warn"`. Each PDF's metadata row then lists a `populated`, `partial`, `empty` or `failed` outcome
+per page, and `validate_page_outputs` checks the written Parquet against the expected page counts. The
+[Nemotron-Parse PDF guide](https://docs.nvidia.com/nemo/curator/latest/curate-text/load-data/nemotron-parse-pdf#check-page-outcomes)
+describes the options.
+
 ## Faster runs
 
 Opt-in settings, measured on 1,000 PDFs (11,788 pages) against four GPUs:

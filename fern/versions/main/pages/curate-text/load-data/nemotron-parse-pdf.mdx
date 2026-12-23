@@ -100,6 +100,45 @@ with create_nemotron_parse_inference_server(model_path="/models/Nemotron-3.5-Par
 
 Use eight client workers per GPU with this server: on 3,000 PDFs they ran 9% more pages per second than four at 1024x1024 pages, and the same at the default page size. The tutorial does this when you pass `--model-path` in place of `--inference-server-endpoint`.
 
+### Check Page Outcomes
+
+Set `track_pages=True` to account for every page up to `max_pages`. Rows keep the zero-based physical page index in `page_number` and `source_ref.page`, even if rendering stops early. The metadata row's `text_content` JSON gains a `page_outcomes` list with `page_number`, `status`, and `reason` for each page:
+
+- `populated`: The reader extracted content.
+- `partial`: With `recover_partial_pages=True`, the reader kept verified blocks from a generation stopped at the token limit or a repetition stop. The content may be incomplete.
+- `empty`: With `verify_blank_pages=True`, the page rendered entirely white and has no PDF text. A blank model response alone is not enough.
+- `failed`: The page failed to render or produce usable output. Its placeholder row carries `materialize_error`.
+
+The writer's default error policy stops the job on a failure row, so write with `on_materialize_error="warn"`:
+
+```python
+pipeline.add_stage(
+    NemotronParsePDFReader(
+        manifest_path="./pdfs.jsonl",
+        pdf_dir="/data/pdfs",
+        inference_server_endpoint="http://localhost:8000/v1",
+        track_pages=True,
+    )
+)
+pipeline.add_stage(
+    InterleavedParquetWriterStage(path="./parsed_pdfs", materialize_on_write=False, on_materialize_error="warn")
+)
+```
+
+To check coverage after the run, map each manifest `file_name` to its page count after applying `max_pages`, and pass the output Parquet paths. This example assumes `document.pdf` has three pages:
+
+```python
+from glob import glob
+
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.validation import validate_page_outputs
+
+expected_pages: dict[str, int] = {"document.pdf": 3}
+output_paths: list[str] = glob("./parsed_pdfs/**/*.parquet", recursive=True)
+counts = validate_page_outputs(expected_pages=expected_pages, output_paths=output_paths)
+```
+
+Validation raises an error for a missing, duplicated, or renumbered document. It can pass with `failed` or `partial` pages, so check the returned counts by status.
+
 ### Parameters
 
 | Parameter | Type | Default | Description |
@@ -121,6 +160,9 @@ Use eight client workers per GPU with this server: on 3,000 PDFs they ran 9% mor
 | `dpi` | int | `300` | Render DPI for PDF pages. |
 | `max_page_size` | tuple[int, int] | `(1664, 2048)` | `(width, height)` box each rendered page must fit in. |
 | `max_pages` | int | `50` | Maximum pages rendered per PDF; longer PDFs are truncated. |
+| `track_pages` | bool | `False` | Keep every page and record its outcome. See [Check Page Outcomes](#check-page-outcomes). |
+| `verify_blank_pages` | bool | `False` | Report a white page with no PDF text as `empty` without a request. Requires `track_pages`. |
+| `recover_partial_pages` | bool | `False` | Keep verified blocks from incomplete generations as `partial`. Requires `track_pages`. |
 | `min_crop_px` | int | `10` | Minimum dimension (pixels) for cropped image regions. |
 | `dataset_name` | str | `"pdf_dataset"` | Logical dataset label written to output rows. |
 | `file_name_field` | str | `"file_name"` | Manifest field naming a single PDF file. |
@@ -130,6 +172,8 @@ Use eight client workers per GPU with this server: on 3,000 PDFs they ran 9% mor
 ### Failure Behavior
 
 A PDF that cannot be read or rendered is skipped, and a task with no renderable PDFs returns no output. Page requests use exponential-backoff retries (`inference_server_max_retries`); a request that still fails raises the task, so the pipeline never emits a partially parsed document. A page whose generation stops at the token limit or a repetition stop is usually the model repeating itself; it produces no rows and is counted in `num_incomplete_outputs`. Output with no parseable block also produces no rows. The executor's failure policy determines whether the run stops or records that task as failed.
+
+With `track_pages=True`, these pages become `failed` rows instead. The reader keeps completed pages and resumes after a crashed or stalled page, allowing up to three render processes per PDF, 60 seconds without progress, and 180 seconds in total. A page request that still fails after retries is `failed` too; authentication and configuration errors still raise the task. To keep failure rows for a PDF that cannot be opened, include its positive `num_pages` in the manifest entry; otherwise the task raises because the page count is unknown. If the PDF has a different count, the reader logs a warning and uses the PDF's count.
 
 ## Output Format
 
@@ -154,7 +198,7 @@ The HTTP stage records additive custom metrics on each output task. Aggregate th
 
 | Custom metric | Description |
 | --- | --- |
-| `num_input_pages`, `num_valid_pages`, `num_skipped_pages` | Page rows presented, sent to the model, and skipped for missing image data. |
+| `num_input_pages`, `num_valid_pages`, `num_skipped_pages` | Page rows presented, sent to the model, and skipped for missing image data. With `track_pages`, skipped pages include render failures and verified blank pages. |
 | `inference_server_request_time` | Seconds spent waiting for page requests. |
 | `total_prompt_tokens`, `total_output_tokens`, `total_output_chars` | Token and character counts across valid pages. |
 | `num_incomplete_outputs` | Pages whose generation stopped at `max_tokens` or a repetition stop. They produce no rows. |

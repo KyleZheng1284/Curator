@@ -328,17 +328,32 @@ class TestNemotronParsePDFReader:
             inference_server_endpoint="http://localhost:8000/v1",
             inference_server_client_num_workers=8,
             max_page_size=(1024, 1024),
+            track_pages=True,
+            verify_blank_pages=True,
+            recover_partial_pages=True,
         )
 
         _, preprocess, inference, _ = reader.decompose()
 
         assert preprocess.max_size == (1024, 1024)
+        assert (preprocess.track_pages, preprocess.verify_blank_pages) == (True, True)
+        assert inference.recover_partial_pages
         assert inference.endpoint == "http://localhost:8000/v1"
         assert inference.num_workers() == 8
 
     def test_requires_an_endpoint(self) -> None:
         with pytest.raises(ValueError, match="inference_server_endpoint"):
             NemotronParsePDFReader(manifest_path="manifest.jsonl", pdf_dir="/pdfs")
+
+    @pytest.mark.parametrize("flag", ["verify_blank_pages", "recover_partial_pages"])
+    def test_page_options_require_tracking(self, flag: str) -> None:
+        with pytest.raises(ValueError, match="require track_pages"):
+            NemotronParsePDFReader(
+                manifest_path="manifest.jsonl",
+                pdf_dir="/pdfs",
+                inference_server_endpoint="http://localhost:8000/v1",
+                **{flag: True},
+            )
 
 
 class TestNemotronParseHTTPClientStage:

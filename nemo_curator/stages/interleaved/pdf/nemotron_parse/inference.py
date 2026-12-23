@@ -21,13 +21,18 @@ import base64
 import contextlib
 import time
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
+from loguru import logger
+from openai import APIConnectionError, APIStatusError
 
 from nemo_curator.models.client.llm_client import GenerationConfig
 from nemo_curator.models.client.openai_client import AsyncOpenAIClient
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import _VERIFIED_BLANK
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
@@ -46,6 +51,7 @@ _NEMOTRON_PARSE_SAMPLING_PARAMS: dict[str, Any] = {
     "seed": 0,
 }
 _OPENAI_GENERATION_CONFIG_FIELDS = {"max_tokens", "seed", "temperature", "top_p"}
+_PAGE_ERROR_STATUSES = {HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, HTTPStatus.TOO_MANY_REQUESTS}
 
 
 def _nemotron_parse_server_generation_config(
@@ -63,11 +69,31 @@ class _HTTPPageResult:
     prompt_tokens: int = 0
     output_tokens: int = 0
     finish_reason: str | None = None
+    materialize_error: str | None = None
+    partial_reason: str | None = None
 
     @property
     def complete(self) -> bool:
         """Whether generation ended on its own, not at the token limit or a repetition stop."""
         return self.finish_reason in (None, "stop", "eos")
+
+    def classify(self, *, recover_partial_pages: bool) -> None:
+        """Record why a tracked page has no usable text, after its usage was counted."""
+        if self.complete:
+            if not self.text.strip():
+                self.text = ""
+                self.materialize_error = self.materialize_error or "empty_response"
+            return
+        reason = self.finish_reason
+        if recover_partial_pages and reason in ("length", "repetition"):
+            from nemo_curator.stages.interleaved.pdf.nemotron_parse._partial_recovery import recover
+
+            self.text = recover(self.text, reason)
+            if self.text:
+                self.partial_reason = reason
+                return
+        self.text = ""
+        self.materialize_error = reason if reason in ("length", "repetition") else "incomplete_generation"
 
 
 @dataclass
@@ -83,6 +109,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     preventing partial document output. A page whose generation stops at the
     token limit or a repetition stop produces no rows and is counted in the
     ``num_incomplete_outputs`` metric.
+    For batches from a tracking :class:`PDFPreprocessStage`, a failed page is
+    recorded in ``materialize_error`` instead, and ``recover_partial_pages=True``
+    keeps verified blocks from length or repetition stops with the stop in
+    ``partial_reason``.
     """
 
     endpoint: str
@@ -93,6 +123,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     inference_batch_size: int = 64
     max_tokens: int = DEFAULT_MAX_TOKENS
     sampling_params: dict[str, Any] = field(default_factory=dict)
+    recover_partial_pages: bool = False
     name: str = "nemotron_parse_inference"
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
@@ -118,32 +149,52 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         client: AsyncOpenAIClient,
         image_bytes: bytes,
         content_type: str,
+        *,
+        isolate_errors: bool = False,
     ) -> _HTTPPageResult:
         image_url = f"data:{content_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
-        response = await client.query_model_response(
-            model=self.model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": PROMPT},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                }
-            ],
-            generation_config=self._generation_config,
-        )
+        try:
+            response = await client.query_model_response(
+                model=self.model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": PROMPT},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                generation_config=self._generation_config,
+            )
+        except (APIConnectionError, APIStatusError, ConnectionError, TimeoutError) as exc:
+            # Do not downgrade authentication, model or generation configuration errors.
+            if not isolate_errors or (
+                isinstance(exc, APIStatusError)
+                and exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
+                and exc.status_code not in _PAGE_ERROR_STATUSES
+            ):
+                raise
+            logger.warning("Nemotron-Parse page request failed after retries: {}", type(exc).__name__)
+            return _HTTPPageResult(materialize_error="request_error")
 
+        if isolate_errors and getattr(response, "error", None):
+            return _HTTPPageResult(materialize_error="request_error")
         choice = response.choices[0] if response.choices else None
+        content = getattr(getattr(choice, "message", None), "content", "") or ""
+        if isolate_errors and not isinstance(content, str):
+            return _HTTPPageResult(materialize_error="invalid_response")
         usage = response.usage
         return _HTTPPageResult(
-            text=str(getattr(getattr(choice, "message", None), "content", "") or ""),
+            text=str(content),
             prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
             output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             finish_reason=getattr(choice, "finish_reason", None),
         )
 
-    async def _query_pages(self, images: list[tuple[bytes, str]]) -> list[_HTTPPageResult]:
+    async def _query_pages(
+        self, images: list[tuple[bytes, str]], *, isolate_errors: bool = False
+    ) -> list[_HTTPPageResult]:
         client = AsyncOpenAIClient(
             max_concurrent_requests=self.inference_batch_size,
             max_retries=self.max_retries,
@@ -155,7 +206,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         try:
             return list(
                 await asyncio.gather(
-                    *(self._query_page(client, image_bytes, content_type) for image_bytes, content_type in images)
+                    *(
+                        self._query_page(client, image_bytes, content_type, isolate_errors=isolate_errors)
+                        for image_bytes, content_type in images
+                    )
                 )
             )
         finally:
@@ -185,38 +239,52 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
     def process(self, task: InterleavedBatch) -> InterleavedBatch | None:
         task_df = task.to_pandas()
-        valid_mask: list[bool] = []
+        tracked = bool(task._metadata.get("track_pages"))
+        pages: list[_HTTPPageResult | None] = []
         images: list[tuple[bytes, str]] = []
 
-        for _, row in task_df.iterrows():
+        for row in task_df.to_dict("records"):
+            if tracked and (row.get("materialize_error") or row.get("source_ref") == _VERIFIED_BLANK):
+                pages.append(_HTTPPageResult(materialize_error=row.get("materialize_error")))
+                continue
             raw_bytes = row.get("binary_content")
             try:
                 image_bytes = bytes(raw_bytes) if raw_bytes is not None else b""
             except TypeError:
                 image_bytes = b""
-            is_valid = bool(image_bytes)
-            valid_mask.append(is_valid)
-            if is_valid:
-                images.append((image_bytes, str(row.get("content_type") or "image/png")))
+            if not image_bytes:
+                pages.append(_HTTPPageResult(materialize_error="missing_image" if tracked else None))
+                continue
+            pages.append(None)
+            images.append((image_bytes, str(row.get("content_type") or "image/png")))
 
-        if not images:
+        if not images and not tracked:
             return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images))
+        results = asyncio.run(self._query_pages(images, isolate_errors=tracked)) if images else []
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
                 results,
                 request_time_s=request_time_s,
-                num_input_pages=len(valid_mask),
+                num_input_pages=len(pages),
                 num_valid_pages=len(images),
             )
         )
 
-        # An incomplete page is mostly repeated text; drop it, as the model's own client does.
-        result_iter = iter(result.text if result.complete else "" for result in results)
-        task_df["text_content"] = [next(result_iter) if is_valid else "" for is_valid in valid_mask]
+        for result in results:
+            if tracked:
+                result.classify(recover_partial_pages=self.recover_partial_pages)
+            elif not result.complete:
+                # An incomplete page is mostly repeated text; drop it, as the model's own client does.
+                result.text = ""
+        result_iter = iter(results)
+        ordered = [page if page is not None else next(result_iter) for page in pages]
+        task_df["text_content"] = [page.text for page in ordered]
+        if tracked:
+            task_df["materialize_error"] = pd.array([page.materialize_error for page in ordered], dtype="string")
+            task_df["partial_reason"] = pd.array([page.partial_reason for page in ordered], dtype="string")
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,

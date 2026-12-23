@@ -175,7 +175,7 @@ def parse_nemotron_output(raw_text: str) -> list[dict[str, Any]]:
     return [
         {"class": b["class"], "text": b["content"], "bbox": b["bbox"]}
         for b in blocks
-        if b["content"] or b["class"] == "Picture"
+        if (b["content"] or "").strip() or b["class"] == "Picture"
     ]
 
 
@@ -203,6 +203,8 @@ def build_interleaved_rows(  # noqa: PLR0913
     page_images: list[Image.Image],
     page_outputs: list[str],
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
+    *,
+    first_page: int = 0,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -213,6 +215,7 @@ def build_interleaved_rows(  # noqa: PLR0913
         page_images: Rendered page images.
         page_outputs: Raw Nemotron-Parse output per page.
         min_crop_px: Minimum pixel dimension for image crops.
+        first_page: Physical index of the first supplied page in the PDF.
     """
     rows: list[dict[str, Any]] = [
         {
@@ -231,7 +234,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     ]
 
     position = 0
-    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
+    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True), start=first_page):
         for elem in parse_nemotron_output(raw_output):
             cls = elem["class"]
             bbox = elem["bbox"]

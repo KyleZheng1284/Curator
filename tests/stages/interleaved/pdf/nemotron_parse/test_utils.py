@@ -58,6 +58,7 @@ class TestParseNemotronOutput:
 
     def test_missing_model_package_names_the_install(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, "nemotron_parse", None)
+        monkeypatch.setitem(sys.modules, "nemotron_parse.postprocessing", None)
 
         with pytest.raises(ImportError, match="--extra nemotron_parse"):
             parse_nemotron_output("raw")
