@@ -79,6 +79,8 @@ pipeline.run(RayDataExecutor())
 
 Use four HTTP client workers per serving GPU. Each worker sends up to `inference_batch_size` page requests at a time.
 
+With `RayDataExecutor`, set `inference_server_concurrent_tasks` above `1` to let each worker process that many tasks at once, so it can start the next task while another task's last pages finish. The tasks share the worker's `inference_batch_size` requests, so the total stays the same: 16 workers with `inference_batch_size=32` send at most 512 requests at a time. Tasks can finish out of order, and each concurrent task holds its pages in memory.
+
 ### Serve the Model from Curator
 
 `create_nemotron_parse_inference_server` returns a Dynamo [inference server](/curate-text/synthetic/inference-server) set up for the model: the model repository's serving flags, its DFlash2 draft model, and a chat template for Dynamo's own chat processor. It needs the `inference_server` extra, `etcd` and `nats-server`, and a local copy of the model repository's `main` branch, which holds the `dflash2` draft model, that the serving nodes can read.
@@ -147,7 +149,8 @@ Validation raises an error for a missing, duplicated, or renumbered document. It
 | `inference_server_endpoint` | str \| None | `None` | OpenAI-compatible endpoint that serves Nemotron-Parse 3.5. Required. |
 | `inference_server_model_name` | str | `"nemotron-parse"` | Served model name used in requests. |
 | `inference_server_client_num_workers` | int | `4` | Fixed HTTP stage workers. Set to `4 * num_gpus`. |
-| `inference_batch_size` | int | `64` | Page requests each HTTP worker has in progress within a task, including request preparation and base64 encoding. It does not split PDFs across tasks. |
+| `inference_server_concurrent_tasks` | int | `1` | Tasks each HTTP worker processes at once with `RayDataExecutor`. They share the worker's `inference_batch_size`. |
+| `inference_batch_size` | int | `64` | Page requests each HTTP worker has in progress, including request preparation and base64 encoding. It does not split PDFs across tasks. |
 | `inference_server_request_timeout_s` | float | `300.0` | Per-page HTTP request timeout. |
 | `inference_server_max_retries` | int | `3` | Retries for transient HTTP failures. |
 | `inference_server_sampling_params` | dict | `{}` | Request fields that override the model card defaults, for example a server-specific field. |

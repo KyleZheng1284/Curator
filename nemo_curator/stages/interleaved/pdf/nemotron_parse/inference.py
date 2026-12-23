@@ -19,10 +19,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from itertools import islice
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -38,7 +40,9 @@ from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import AsyncGenerator, Iterable, Iterator
+
+    from nemo_curator.backends.base import WorkerMetadata
 
 # The served name in the model card's `vllm serve` command.
 DEFAULT_MODEL_NAME = "nemotron-parse"
@@ -100,14 +104,49 @@ class _HTTPPageResult:
         self.materialize_error = reason if reason in ("length", "repetition") else "incomplete_generation"
 
 
+class _RequestBudget:
+    """FIFO page admission across the independent event loops of one Ray actor."""
+
+    def __init__(self, capacity: int) -> None:
+        self._available = capacity
+        self._lock = threading.Lock()
+        self._waiting: OrderedDict[asyncio.Event, asyncio.AbstractEventLoop] = OrderedDict()
+
+    @contextlib.asynccontextmanager
+    async def slot(self) -> AsyncGenerator[None, None]:
+        """Hold a credit from before image preparation through the final HTTP attempt."""
+        waiter = None
+        with self._lock:
+            if self._available:
+                self._available -= 1
+            else:
+                waiter = asyncio.Event()
+                self._waiting[waiter] = asyncio.get_running_loop()
+        try:
+            if waiter is not None:
+                await waiter.wait()
+            yield
+        finally:
+            with self._lock:
+                # Cancellation can race with a handoff. Only a queued waiter has no credit to return.
+                if waiter is None or self._waiting.pop(waiter, None) is None:
+                    if self._waiting:
+                        event, loop = self._waiting.popitem(last=False)
+                        loop.call_soon_threadsafe(event.set)
+                    else:
+                        self._available += 1
+
+
 @dataclass
 class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, InterleavedBatch]):
     """Call Nemotron-Parse 3.5 through an OpenAI-compatible HTTP endpoint.
 
     ``model_name`` is the served name used in requests.
     ``inference_batch_size`` is the number of page requests each worker has in
-    progress within a task, including request preparation; tune it on the
-    target hardware and corpus.
+    progress, including request preparation; tune it on the target hardware
+    and corpus. With ``concurrent_tasks`` above 1, a Ray Data actor processes
+    up to that many tasks at once, and they share its ``inference_batch_size``
+    requests.
     ``sampling_params`` overrides request fields, for example a server-specific
     field such as vLLM's ``repetition_detection``.
     A page request that still fails after client retries raises the whole task,
@@ -129,6 +168,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     max_tokens: int = DEFAULT_MAX_TOKENS
     sampling_params: dict[str, Any] = field(default_factory=dict)
     recover_partial_pages: bool = False
+    concurrent_tasks: int = 1
+    _budget: _RequestBudget | None = field(default=None, init=False, repr=False, compare=False)
     name: str = "nemotron_parse_inference"
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
@@ -137,6 +178,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         self.inference_batch_size = int(self.inference_batch_size)
         if self.inference_batch_size < 1:
             msg = "inference_batch_size must be at least 1"
+            raise ValueError(msg)
+        if type(self.concurrent_tasks) is not int or self.concurrent_tasks < 1:
+            msg = "concurrent_tasks must be a positive integer"
             raise ValueError(msg)
         self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens, self.sampling_params)
 
@@ -147,7 +191,15 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         return ["data"], []
 
     def ray_stage_spec(self) -> dict[str, Any]:
+        if self.concurrent_tasks > 1:
+            return {"is_actor_stage": True, "actor_concurrency": self.concurrent_tasks}
         return {"is_actor_stage": False}
+
+    def setup(self, worker_metadata: WorkerMetadata | None = None) -> None:
+        """Create the shared budget on the worker, after stage serialization."""
+        super().setup(worker_metadata)
+        if self.concurrent_tasks > 1:
+            self._budget = _RequestBudget(self.inference_batch_size)
 
     async def _query_page(
         self,
@@ -198,8 +250,11 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         )
 
     async def _query_pages(
-        self, images: Iterable[tuple[bytes, str]], *, isolate_errors: bool = False
+        self, images: Iterable[tuple[bytes, str]], *, isolate_errors: bool = False, page_count: int | None = None
     ) -> list[_HTTPPageResult]:
+        if self.concurrent_tasks > 1 and self._budget is None:
+            msg = "Concurrent tasks require worker setup before inference"
+            raise RuntimeError(msg)
         client = AsyncOpenAIClient(
             max_concurrent_requests=self.inference_batch_size,
             max_retries=self.max_retries,
@@ -210,18 +265,27 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         )
         # The client's semaphore is acquired after base64 encoding, so admit pages before reading their bytes.
         remaining = enumerate(images)
-        pending: dict[asyncio.Task[_HTTPPageResult], int] = {}
         results: dict[int, _HTTPPageResult] = {}
+        # Each iterator belongs to one event loop. Reserve work before waiting for a
+        # credit so a finished task need not wait behind another task's last page.
+        work = count() if page_count is None else iter(range(page_count))
+
+        async def query() -> None:
+            for _ in work:
+                async with self._budget.slot() if self._budget else contextlib.nullcontext():
+                    item = next(remaining, None)
+                    if item is None:
+                        return
+                    index, (image_bytes, content_type) = item
+                    results[index] = await self._query_page(
+                        client, image_bytes, content_type, isolate_errors=isolate_errors
+                    )
+                    del item, image_bytes
+
+        workers = self.inference_batch_size if page_count is None else min(self.inference_batch_size, page_count)
+        pending = [asyncio.create_task(query()) for _ in range(workers)]
         try:
-            while True:
-                for index, (image_bytes, content_type) in islice(remaining, self.inference_batch_size - len(pending)):
-                    request = self._query_page(client, image_bytes, content_type, isolate_errors=isolate_errors)
-                    pending[asyncio.create_task(request)] = index
-                if not pending:
-                    break
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for request in sorted(done, key=pending.__getitem__):
-                    results[pending.pop(request)] = request.result()
+            await asyncio.gather(*pending)
         finally:
             for request in pending:
                 request.cancel()
@@ -283,7 +347,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images, isolate_errors=tracked))
+        results = asyncio.run(self._query_pages(images, isolate_errors=tracked, page_count=len(task_df)))
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(

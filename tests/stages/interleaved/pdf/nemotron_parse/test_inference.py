@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -16,7 +19,7 @@ import pytest
 from openai import APIStatusError
 
 from nemo_curator.models.client.openai_client import AsyncOpenAIClient
-from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import NemotronParseHTTPClientStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import NemotronParseHTTPClientStage, _RequestBudget
 from nemo_curator.tasks import InterleavedBatch
 
 _ENDPOINT = "http://localhost/v1"
@@ -45,6 +48,94 @@ def _batch(*pages: dict[str, object], tracked: bool = True) -> InterleavedBatch:
 def _response(text: str, reason: str = "stop") -> SimpleNamespace:
     choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=reason)
     return SimpleNamespace(choices=[choice], usage=None)
+
+
+def test_actor_tasks_share_preparation_budget_and_finish_independently() -> None:
+    stage = NemotronParseHTTPClientStage(endpoint=_ENDPOINT, inference_batch_size=2, concurrent_tasks=2)
+    stage.setup()
+    started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    active: set[bytes] = set()
+    peak = 0
+
+    class Image(bytes):
+        def __bytes__(self) -> bytes:
+            nonlocal peak
+            with lock:
+                active.add(self)
+                peak = max(peak, len(active))
+            return super().__bytes__()
+
+    def run(*names: bytes) -> list[str]:
+        task = _batch(*({} for _ in names))
+        frame = task.to_pandas()
+        frame["binary_content"] = [Image(name) for name in names]
+        task.data = frame
+        result = copy(stage).process(task)
+        assert result is not None
+        return result.to_pyarrow()["text_content"].to_pylist()
+
+    async def create(*, messages: list[dict[str, Any]], **_kwargs: object) -> SimpleNamespace:
+        name = base64.b64decode(messages[0]["content"][1]["image_url"]["url"].split(",", 1)[1])
+        if name == b"slow":
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        else:
+            await asyncio.sleep(0)
+        with lock:
+            active.remove(name)
+        return _response(name.decode())
+
+    with patch("nemo_curator.models.client.openai_client.AsyncOpenAI") as sdk, ThreadPoolExecutor(2) as pool:
+        sdk.return_value.chat.completions.create = create
+        sdk.return_value.close = AsyncMock()
+        slow = pool.submit(run, b"slow")
+        try:
+            assert started.wait(5)
+            fast = pool.submit(run, b"one", b"two", b"three")
+            assert fast.result(timeout=5) == ["one", "two", "three"]
+            assert not slow.done()
+        finally:
+            release.set()
+        assert slow.result(timeout=5) == ["slow"]
+        assert sdk.return_value.close.await_count == 2
+    assert peak == 2
+    assert not active
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_cancelled_waiter_does_not_leak_or_duplicate_credit(handoff: bool) -> None:
+    budget = _RequestBudget(1)
+
+    async def acquire() -> None:
+        async with budget.slot():
+            return
+
+    async def race() -> None:
+        async with budget.slot():
+            waiter = asyncio.create_task(acquire())
+            await asyncio.sleep(0)
+            if not handoff:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+        if handoff:
+            waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        async with budget.slot():
+            next_waiter = asyncio.create_task(acquire())
+            await asyncio.sleep(0)
+            assert not next_waiter.done()
+        await next_waiter
+
+    asyncio.run(asyncio.wait_for(race(), timeout=2))
+
+
+def test_concurrent_tasks_require_worker_setup() -> None:
+    stage = NemotronParseHTTPClientStage(endpoint=_ENDPOINT, concurrent_tasks=2)
+    with pytest.raises(RuntimeError, match="setup"):
+        stage.process(_batch({}))
 
 
 def test_page_window_bounds_preparation_and_refills_before_slow_page_finishes() -> None:
@@ -109,7 +200,8 @@ def test_page_window_bounds_preparation_and_refills_before_slow_page_finishes() 
     assert metrics["num_empty_outputs"] == 0
 
 
-def test_fatal_request_cancels_and_drains_siblings_before_client_close() -> None:
+@pytest.mark.parametrize("concurrent_tasks", [1, 2])
+def test_fatal_request_cancels_and_drains_siblings_before_client_close(concurrent_tasks: int) -> None:
     events: list[str] = []
     error = APIStatusError("unauthorized", response=Mock(status_code=401), body=None)
 
@@ -127,7 +219,8 @@ def test_fatal_request_cancels_and_drains_siblings_before_client_close() -> None
     async def close() -> None:
         events.append("closed")
 
-    stage = NemotronParseHTTPClientStage(endpoint=_ENDPOINT, inference_batch_size=2)
+    stage = NemotronParseHTTPClientStage(endpoint=_ENDPOINT, inference_batch_size=2, concurrent_tasks=concurrent_tasks)
+    stage.setup()
     with patch("nemo_curator.models.client.openai_client.AsyncOpenAI") as sdk:
         sdk.return_value.chat.completions.create = create
         sdk.return_value.close = close
