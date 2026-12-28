@@ -462,6 +462,33 @@ filesystem. The setting affects the workflow's GPU-backed cuDF intermediate and
 output writes, not general CPU-based writes. See [Tune GPU Writes for the Target Filesystem](/reference/infra/gpu-processing#tune-gpu-writes-for-the-target-filesystem) for details.
 </Accordion>
 
+## Audit information retained after deduplication
+
+A high cosine score can come from a repeated introduction, template, or header. To compare deletion rules, audit whether the final retained document preserves the removed document's useful facts, numbers, conditions, instructions, and explanations.
+
+The repository's standalone `benchmarking/scripts/dedup_retention_audit.py` pairs each sampled source with its final keeper under each rule. It follows removal chains and uses the same sample across rules. For Curator, join the IDs actually selected for removal to the Pairwise cache by the workflow ID field. Use Pairwise `max_id` as the immediate match. Export a JSONL row such as `{"removed_id":"b","keeper_id":"a"}` for each removal and use string IDs throughout.
+
+```bash
+python benchmarking/scripts/dedup_retention_audit.py prepare \
+  --arm baseline baseline-removals.jsonl --arm verifier verifier-removals.jsonl \
+  --size 200 --seed 42 --output audit.json
+```
+
+Review a source in isolation first and identify the information units to score. Mark a safety condition, exact value, negation, or other detail whose alteration would materially change the meaning as `protected`. Mark ordinary substantive content as `useful` and generic repeated template material as `boilerplate`. Then compare against each distinct final keeper with the rule name hidden. Record whether each unit is `covered`, `missing`, `changed`, or `uncertain`. For example, one line of `assessments.jsonl` can be:
+
+```json
+{"source_id":"b","units":[{"unit_id":"temperature-limit","importance":"protected","coverage":{"a":"changed"}}]}
+```
+
+Provide every sampled source and a judgment for each distinct final keeper other than the source itself. The tool counts units on retained sources as covered. Record evidence spans alongside judgments when reviewers need to reconcile differences.
+
+```bash
+python benchmarking/scripts/dedup_retention_audit.py score \
+  audit.json assessments.jsonl --output retention.json
+```
+
+Compare counts of protected missing or changed units, documents with any confirmed loss, important-unit preservation, and removed document and token volume. Match removal volume when comparing rules, and report uncertain units separately. The shared sample estimates loss among documents affected by at least one rule. For corpus-level loss, search a sample of flagged units across the full retained corpus, including other keepers, and report the recovery rate separately. This audit measures preservation of information in the data. Held-out model evaluation is a separate measurement of whether pretraining learned it.
+
 ## Output Format
 
 The semantic deduplication process produces the following directory structure in your configured `cache_path`:
