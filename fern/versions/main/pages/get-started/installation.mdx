@@ -89,12 +89,12 @@ Source installs with `uv sync --all-extras` read the equivalent override directl
    cd Curator
    ```
 
-2. For a released version, check out its published release tag before syncing. Install uv if needed, sync all extras and development groups, then activate the environment.
+2. For a released version, check out its published release tag before syncing. Install uv if needed, sync the extras and development groups, then activate the environment. The command leaves out the `nemotron_parse` extra, whose vLLM plugin stops vLLM from running in this environment.
 
    ```bash
    curl -LsSf https://astral.sh/uv/0.12.1/install.sh | sh
    source $HOME/.local/bin/env
-   uv sync --all-extras --all-groups
+   uv sync --all-extras --no-extra nemotron_parse --all-groups
    source .venv/bin/activate
    ```
 
@@ -150,7 +150,7 @@ these features:
 
 - interleaved image decoding, `InterleavedBlurFilterStage`,
   `InterleavedQRCodeFilterStage`, or `InterleavedCLIPScoreFilterStage`;
-- Nemotron-Parse PDF postprocessing; or
+- Nemotron-Parse PDF page rendering; or
 - video target-resolution frame resizing or motion-vector filtering.
 
 For a PyPI installation, run:
